@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
-git2.workspace = true
 qletmanage-core = { path = "../qletmanage-core" }
 serde.workspace = true
 thiserror.workspace = true

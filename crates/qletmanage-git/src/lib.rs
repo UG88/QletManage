@@ -1,72 +1,154 @@
 use chrono::{DateTime, TimeZone, Utc};
-use git2::{
-    BranchType, Cred, DiffOptions, FetchOptions, IndexAddOption, PushOptions, RemoteCallbacks,
-    Repository, Signature, StatusOptions,
-};
 use qletmanage_core::{BranchInfo, CommitInfo, FileChangeKind, GitFileStatus, QletError, Result};
 use std::path::Path;
+use std::process::{Command, Output};
 
-fn map_git_err(e: git2::Error) -> QletError {
-    QletError::Git(e.message().to_string())
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn git_cmd(cwd: Option<&Path>, token: Option<&str>) -> Command {
+    let mut cmd = Command::new("git");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GCM_INTERACTIVE", "never");
+
+    if let Some(tok) = token {
+        if !tok.is_empty() {
+            // Configure HTTPS credential rewrite in-memory via env vars (never written to disk)
+            cmd.env("GIT_CONFIG_COUNT", "1");
+            cmd.env(
+                "GIT_CONFIG_KEY_0",
+                format!("url.https://x-access-token:{tok}@github.com/.insteadOf"),
+            );
+            cmd.env("GIT_CONFIG_VALUE_0", "https://github.com/");
+        }
+    }
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    cmd
 }
 
-fn make_callbacks<'a>(token: Option<&'a str>) -> RemoteCallbacks<'a> {
-    let mut callbacks = RemoteCallbacks::new();
-    if let Some(tok) = token {
-        let tok_owned = tok.to_string();
-        callbacks.credentials(move |_url, username_from_url, _allowed_types| {
-            let user = username_from_url.unwrap_or("x-access-token");
-            Cred::userpass_plaintext(user, &tok_owned)
-        });
+fn sanitize_err(msg: &str, token: Option<&str>) -> String {
+    match token {
+        Some(tok) if !tok.is_empty() => msg.replace(tok, "[REDACTED]"),
+        _ => msg.to_string(),
     }
-    callbacks
+}
+
+fn run_git_output(cwd: Option<&Path>, args: &[&str], token: Option<&str>) -> Result<Output> {
+    let output = git_cmd(cwd, token)
+        .args(args)
+        .output()
+        .map_err(|e| QletError::Git(format!("Failed to invoke git CLI: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            "git command failed"
+        };
+        return Err(QletError::Git(sanitize_err(detail, token)));
+    }
+
+    Ok(output)
+}
+
+fn run_git_stdout(cwd: &Path, args: &[&str], token: Option<&str>) -> Result<String> {
+    let output = run_git_output(Some(cwd), args, token)?;
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn git_succeeds(cwd: &Path, args: &[&str]) -> bool {
+    git_cmd(Some(cwd), None)
+        .args(args)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 pub fn init_repo(path: &Path, initial_branch: Option<&str>) -> Result<()> {
-    let mut opts = git2::RepositoryInitOptions::new();
+    std::fs::create_dir_all(path)?;
+    let mut args = vec!["init"];
     if let Some(branch) = initial_branch {
-        opts.initial_head(branch);
+        args.push("-b");
+        args.push(branch);
     }
-    Repository::init_opts(path, &opts).map_err(map_git_err)?;
+    run_git_output(Some(path), &args, None)?;
     Ok(())
 }
 
 pub fn clone_repo(url: &str, dest: &Path, token: Option<&str>) -> Result<()> {
-    let callbacks = make_callbacks(token);
-    let mut fetch_opts = FetchOptions::new();
-    fetch_opts.remote_callbacks(callbacks);
-
-    let mut builder = git2::build::RepoBuilder::new();
-    builder.fetch_options(fetch_opts);
-    builder.clone(url, dest).map_err(map_git_err)?;
+    let dest_str = dest.to_string_lossy();
+    run_git_output(None, &["clone", url, dest_str.as_ref()], token)?;
     Ok(())
 }
 
 pub fn ensure_remote(repo_path: &Path, name: &str, url: &str) -> Result<()> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    if repo.find_remote(name).is_ok() {
-        repo.remote_set_url(name, url).map_err(map_git_err)?;
+    if git_succeeds(repo_path, &["remote", "get-url", name]) {
+        run_git_output(Some(repo_path), &["remote", "set-url", name, url], None)?;
     } else {
-        repo.remote(name, url).map_err(map_git_err)?;
+        run_git_output(Some(repo_path), &["remote", "add", name, url], None)?;
     }
     Ok(())
 }
 
+fn kind_from_code(c: u8) -> Option<FileChangeKind> {
+    match c {
+        b'A' => Some(FileChangeKind::Added),
+        b'M' | b'T' => Some(FileChangeKind::Modified),
+        b'D' => Some(FileChangeKind::Deleted),
+        b'R' | b'C' => Some(FileChangeKind::Renamed),
+        _ => None,
+    }
+}
+
 pub fn status(repo_path: &Path) -> Result<Vec<GitFileStatus>> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .include_ignored(false);
-
-    let statuses = repo.statuses(Some(&mut opts)).map_err(map_git_err)?;
+    let output = run_git_output(
+        Some(repo_path),
+        &["status", "--porcelain=v1", "-z", "-uall"],
+        None,
+    )?;
+    let raw = &output.stdout;
     let mut out = Vec::new();
+    let mut i = 0;
 
-    for entry in statuses.iter() {
-        let path = entry.path().unwrap_or("").to_string();
-        let st = entry.status();
+    while i < raw.len() {
+        let Some(rel_nul) = raw[i..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let entry = &raw[i..i + rel_nul];
+        i += rel_nul + 1;
 
-        if st.is_conflicted() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let path = String::from_utf8_lossy(&entry[3..]).to_string();
+
+        // With `-z`, rename/copy entries emit an extra NUL-terminated source path right after.
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(orig_nul) = raw[i..].iter().position(|&b| b == 0) {
+                i += orig_nul + 1;
+            }
+        }
+
+        let conflicted = x == b'U'
+            || y == b'U'
+            || (x == b'A' && y == b'A')
+            || (x == b'D' && y == b'D');
+        if conflicted {
             out.push(GitFileStatus {
                 path,
                 staged: false,
@@ -75,55 +157,28 @@ pub fn status(repo_path: &Path) -> Result<Vec<GitFileStatus>> {
             continue;
         }
 
-        if st.is_index_new() {
-            out.push(GitFileStatus {
-                path: path.clone(),
-                staged: true,
-                kind: FileChangeKind::Added,
-            });
-        } else if st.is_index_modified() {
-            out.push(GitFileStatus {
-                path: path.clone(),
-                staged: true,
-                kind: FileChangeKind::Modified,
-            });
-        } else if st.is_index_deleted() {
-            out.push(GitFileStatus {
-                path: path.clone(),
-                staged: true,
-                kind: FileChangeKind::Deleted,
-            });
-        } else if st.is_index_renamed() {
-            out.push(GitFileStatus {
-                path: path.clone(),
-                staged: true,
-                kind: FileChangeKind::Renamed,
-            });
-        }
-
-        if st.is_wt_new() {
+        if x == b'?' && y == b'?' {
             out.push(GitFileStatus {
                 path,
                 staged: false,
                 kind: FileChangeKind::Untracked,
             });
-        } else if st.is_wt_modified() {
+            continue;
+        }
+
+        if let Some(kind) = kind_from_code(x) {
             out.push(GitFileStatus {
-                path,
-                staged: false,
-                kind: FileChangeKind::Modified,
+                path: path.clone(),
+                staged: true,
+                kind,
             });
-        } else if st.is_wt_deleted() {
+        }
+
+        if let Some(kind) = kind_from_code(y) {
             out.push(GitFileStatus {
                 path,
                 staged: false,
-                kind: FileChangeKind::Deleted,
-            });
-        } else if st.is_wt_renamed() {
-            out.push(GitFileStatus {
-                path,
-                staged: false,
-                kind: FileChangeKind::Renamed,
+                kind,
             });
         }
     }
@@ -132,76 +187,31 @@ pub fn status(repo_path: &Path) -> Result<Vec<GitFileStatus>> {
 }
 
 pub fn stage_all(repo_path: &Path) -> Result<()> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let mut index = repo.index().map_err(map_git_err)?;
-    index
-        .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
-        .map_err(map_git_err)?;
-    index.update_all(["*"].iter(), None).map_err(map_git_err)?;
-    index.write().map_err(map_git_err)?;
+    run_git_output(Some(repo_path), &["add", "-A"], None)?;
     Ok(())
 }
 
 pub fn stage_file(repo_path: &Path, rel_path: &str) -> Result<()> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let mut index = repo.index().map_err(map_git_err)?;
-    let full = repo_path.join(rel_path);
-    if full.exists() {
-        index.add_path(Path::new(rel_path)).map_err(map_git_err)?;
-    } else {
-        index
-            .remove_path(Path::new(rel_path))
-            .map_err(map_git_err)?;
-    }
-    index.write().map_err(map_git_err)?;
+    run_git_output(Some(repo_path), &["add", "-A", "--", rel_path], None)?;
     Ok(())
 }
 
 pub fn unstage_file(repo_path: &Path, rel_path: &str) -> Result<()> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    if let Ok(head) = repo.head() {
-        let obj = head.peel(git2::ObjectType::Commit).map_err(map_git_err)?;
-        repo.reset_default(Some(&obj), [rel_path])
-            .map_err(map_git_err)?;
+    if git_succeeds(repo_path, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
+        run_git_output(Some(repo_path), &["reset", "-q", "HEAD", "--", rel_path], None)?;
     } else {
-        let mut index = repo.index().map_err(map_git_err)?;
-        index
-            .remove_path(Path::new(rel_path))
-            .map_err(map_git_err)?;
-        index.write().map_err(map_git_err)?;
+        run_git_output(Some(repo_path), &["rm", "--cached", "-q", "--", rel_path], None)?;
     }
     Ok(())
 }
 
 pub fn diff_text(repo_path: &Path, staged: bool) -> Result<String> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let mut opts = DiffOptions::new();
-    let diff = if staged {
-        let tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
-        repo.diff_tree_to_index(tree.as_ref(), None, Some(&mut opts))
-            .map_err(map_git_err)?
+    let args: &[&str] = if staged {
+        &["diff", "--cached", "--no-color"]
     } else {
-        repo.diff_index_to_workdir(None, Some(&mut opts))
-            .map_err(map_git_err)?
+        &["diff", "--no-color"]
     };
-
-    let mut text = String::new();
-    diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
-        if let Ok(s) = std::str::from_utf8(line.content()) {
-            let prefix = match line.origin() {
-                '+' | '-' | ' ' => Some(line.origin()),
-                _ => None,
-            };
-            if let Some(p) = prefix {
-                text.push(p);
-            }
-            text.push_str(s);
-        }
-        true
-    })
-    .map_err(map_git_err)?;
-
-    Ok(text)
+    run_git_stdout(repo_path, args, None)
 }
 
 pub fn commit(
@@ -216,45 +226,55 @@ pub fn commit(
         ));
     }
 
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let mut index = repo.index().map_err(map_git_err)?;
-    let tree_id = index.write_tree().map_err(map_git_err)?;
-    let tree = repo.find_tree(tree_id).map_err(map_git_err)?;
-    let sig = Signature::now(author_name, author_email).map_err(map_git_err)?;
+    let name_cfg = format!("user.name={author_name}");
+    let email_cfg = format!("user.email={author_email}");
+    run_git_output(
+        Some(repo_path),
+        &["-c", &name_cfg, "-c", &email_cfg, "commit", "-m", message],
+        None,
+    )?;
 
-    let oid = if let Ok(head) = repo.head() {
-        let parent = head.peel_to_commit().map_err(map_git_err)?;
-        repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &[&parent])
-            .map_err(map_git_err)?
-    } else {
-        repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &[])
-            .map_err(map_git_err)?
-    };
-
-    Ok(oid.to_string())
+    let sha = run_git_stdout(repo_path, &["rev-parse", "HEAD"], None)?;
+    Ok(sha.trim().to_string())
 }
 
 pub fn list_branches(repo_path: &Path) -> Result<Vec<BranchInfo>> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let mut out = Vec::new();
+    let stdout = run_git_stdout(
+        repo_path,
+        &[
+            "for-each-ref",
+            "--format=%(HEAD)\t%(refname)\t%(refname:short)\t%(objectname)\t%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+        None,
+    )?;
 
-    for item in repo.branches(None).map_err(map_git_err)? {
-        let (branch, btype) = item.map_err(map_git_err)?;
-        let name = branch
-            .name()
-            .map_err(map_git_err)?
-            .unwrap_or("")
-            .to_string();
-        let commit_sha = branch
-            .get()
-            .target()
-            .map(|o| o.to_string())
-            .unwrap_or_default();
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let symref = parts.get(4).copied().unwrap_or("");
+        if !symref.is_empty() {
+            continue;
+        }
+
+        let is_head = parts[0].trim() == "*";
+        let full_ref = parts[1];
+        let name = parts[2].to_string();
+        let commit_sha = parts[3].trim().to_string();
+        let is_remote = full_ref.starts_with("refs/remotes/");
+
         out.push(BranchInfo {
             name,
             commit_sha,
-            is_head: branch.is_head(),
-            is_remote: btype == BranchType::Remote,
+            is_head,
+            is_remote,
             ahead: 0,
             behind: 0,
         });
@@ -264,63 +284,67 @@ pub fn list_branches(repo_path: &Path) -> Result<Vec<BranchInfo>> {
 }
 
 pub fn create_and_checkout_branch(repo_path: &Path, branch_name: &str) -> Result<()> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let head = repo.head().map_err(map_git_err)?;
-    let target = head.peel_to_commit().map_err(map_git_err)?;
-    repo.branch(branch_name, &target, false)
-        .map_err(map_git_err)?;
-    checkout_branch(repo_path, branch_name)
+    run_git_output(Some(repo_path), &["checkout", "-b", branch_name], None)?;
+    Ok(())
 }
 
 pub fn checkout_branch(repo_path: &Path, branch_name: &str) -> Result<()> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let refname = format!("refs/heads/{branch_name}");
-    let obj = repo.revparse_single(&refname).map_err(map_git_err)?;
-    repo.checkout_tree(&obj, None).map_err(map_git_err)?;
-    repo.set_head(&refname).map_err(map_git_err)?;
+    run_git_output(Some(repo_path), &["checkout", branch_name], None)?;
     Ok(())
 }
 
 pub fn ensure_branch_checked_out(repo_path: &Path, branch_name: &str) -> Result<()> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
     let refname = format!("refs/heads/{branch_name}");
-    if repo.find_reference(&refname).is_ok() {
+    if git_succeeds(repo_path, &["show-ref", "--verify", "--quiet", &refname]) {
         return checkout_branch(repo_path, branch_name);
     }
-    if repo.head().is_ok() {
+    if git_succeeds(repo_path, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
         return create_and_checkout_branch(repo_path, branch_name);
     }
-    repo.set_head(&refname).map_err(map_git_err)?;
+    run_git_output(Some(repo_path), &["symbolic-ref", "HEAD", &refname], None)?;
     Ok(())
 }
 
 pub fn list_commits(repo_path: &Path, limit: usize) -> Result<Vec<CommitInfo>> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let mut revwalk = repo.revwalk().map_err(map_git_err)?;
-    if revwalk.push_head().is_err() {
+    if !git_succeeds(repo_path, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
         return Ok(Vec::new());
     }
 
+    let limit_str = limit.max(1).to_string();
+    let stdout = run_git_stdout(
+        repo_path,
+        &[
+            "log",
+            "-n",
+            &limit_str,
+            "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%ct%x1f%B%x1e",
+        ],
+        None,
+    )?;
+
     let mut out = Vec::new();
-    for oid_res in revwalk.take(limit) {
-        let oid = oid_res.map_err(map_git_err)?;
-        let commit = repo.find_commit(oid).map_err(map_git_err)?;
-        let sha = oid.to_string();
-        let short_sha = sha.chars().take(7).collect();
-        let author = commit.author();
-        let ts_secs = commit.time().seconds();
+    for record in stdout.split('\x1e') {
+        let record = record.trim_matches(|c| c == '\r' || c == '\n');
+        if record.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = record.splitn(6, '\x1f').collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        let ts_secs = fields[4].trim().parse::<i64>().unwrap_or(0);
         let timestamp: DateTime<Utc> = Utc
             .timestamp_opt(ts_secs, 0)
             .single()
             .unwrap_or_else(Utc::now);
 
         out.push(CommitInfo {
-            sha,
-            short_sha,
-            message: commit.message().unwrap_or("").trim().to_string(),
-            author_name: author.name().unwrap_or("Unknown").to_string(),
-            author_email: author.email().unwrap_or("").to_string(),
+            sha: fields[0].trim().to_string(),
+            short_sha: fields[1].trim().to_string(),
+            author_name: fields[2].trim().to_string(),
+            author_email: fields[3].trim().to_string(),
             timestamp,
+            message: fields[5].trim().to_string(),
         });
     }
 
@@ -328,13 +352,7 @@ pub fn list_commits(repo_path: &Path, limit: usize) -> Result<Vec<CommitInfo>> {
 }
 
 pub fn fetch_remote(repo_path: &Path, remote_name: &str, token: Option<&str>) -> Result<()> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let mut remote = repo.find_remote(remote_name).map_err(map_git_err)?;
-    let mut opts = FetchOptions::new();
-    opts.remote_callbacks(make_callbacks(token));
-    remote
-        .fetch(&[] as &[&str], Some(&mut opts), None)
-        .map_err(map_git_err)?;
+    run_git_output(Some(repo_path), &["fetch", remote_name], token)?;
     Ok(())
 }
 
@@ -344,38 +362,12 @@ pub fn pull_fast_forward(
     branch_name: &str,
     token: Option<&str>,
 ) -> Result<()> {
-    fetch_remote(repo_path, remote_name, token)?;
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let fetch_ref = format!("refs/remotes/{remote_name}/{branch_name}");
-    let fetch_commit = repo
-        .find_reference(&fetch_ref)
-        .and_then(|r| r.peel_to_commit())
-        .map_err(map_git_err)?;
-    let annotated = repo
-        .find_annotated_commit(fetch_commit.id())
-        .map_err(map_git_err)?;
-
-    let (analysis, _) = repo.merge_analysis(&[&annotated]).map_err(map_git_err)?;
-    if analysis.is_up_to_date() {
-        return Ok(());
-    }
-    if analysis.is_fast_forward() {
-        let local_ref = format!("refs/heads/{branch_name}");
-        if let Ok(mut reference) = repo.find_reference(&local_ref) {
-            reference
-                .set_target(fetch_commit.id(), "QletManage fast-forward pull")
-                .map_err(map_git_err)?;
-        }
-        repo.set_head(&local_ref).map_err(map_git_err)?;
-        repo.checkout_head(Some(git2::build::CheckoutBuilder::default().force()))
-            .map_err(map_git_err)?;
-        Ok(())
-    } else {
-        Err(QletError::Git(
-            "Remote branch has diverged; fast-forward pull is not possible without merge or rebase"
-                .to_string(),
-        ))
-    }
+    run_git_output(
+        Some(repo_path),
+        &["pull", "--ff-only", remote_name, branch_name],
+        token,
+    )?;
+    Ok(())
 }
 
 pub fn push_branch(
@@ -384,14 +376,8 @@ pub fn push_branch(
     branch_name: &str,
     token: Option<&str>,
 ) -> Result<()> {
-    let repo = Repository::open(repo_path).map_err(map_git_err)?;
-    let mut remote = repo.find_remote(remote_name).map_err(map_git_err)?;
-    let mut opts = PushOptions::new();
-    opts.remote_callbacks(make_callbacks(token));
     let refspec = format!("refs/heads/{branch_name}:refs/heads/{branch_name}");
-    remote
-        .push(&[&refspec], Some(&mut opts))
-        .map_err(map_git_err)?;
+    run_git_output(Some(repo_path), &["push", remote_name, &refspec], token)?;
     Ok(())
 }
 
@@ -403,7 +389,7 @@ mod tests {
     #[test]
     fn init_commit_branch_and_push_to_bare_remote() {
         let remote_dir = TempDir::new().expect("remote dir");
-        Repository::init_bare(remote_dir.path()).expect("init bare");
+        run_git_output(Some(remote_dir.path()), &["init", "--bare"], None).expect("init bare");
 
         let work_dir = TempDir::new().expect("work dir");
         init_repo(work_dir.path(), Some("main")).expect("init repo");
@@ -422,7 +408,7 @@ mod tests {
         stage_all(work_dir.path()).expect("stage all");
         let sha =
             commit(work_dir.path(), "Initial commit", "Dev", "dev@example.com").expect("commit");
-        assert_eq!(sha.len(), 40);
+        assert!(sha.len() >= 40);
 
         push_branch(work_dir.path(), "origin", "main", None).expect("push");
 
@@ -434,11 +420,9 @@ mod tests {
         let branches = list_branches(work_dir.path()).expect("branches");
         assert!(branches.iter().any(|b| b.name == "feature/ui" && b.is_head));
 
-        // Empty commit message rejected
         let err = commit(work_dir.path(), "   ", "Dev", "dev@example.com").expect_err("empty msg");
         assert!(matches!(err, QletError::Validation(_)));
 
-        // Stage deletion via stage_all
         std::fs::remove_file(work_dir.path().join("README.md")).unwrap();
         stage_all(work_dir.path()).expect("stage deletion");
         let st = status(work_dir.path()).expect("status");
@@ -446,9 +430,36 @@ mod tests {
             .iter()
             .any(|s| s.path == "README.md" && s.staged && s.kind == FileChangeKind::Deleted));
 
-        // ensure_branch_checked_out creates a new branch when missing and checks out existing
         ensure_branch_checked_out(work_dir.path(), "release/v1").expect("ensure branch");
         let branches = list_branches(work_dir.path()).expect("branches");
         assert!(branches.iter().any(|b| b.name == "release/v1" && b.is_head));
+    }
+
+    #[test]
+    fn supports_sha256_repositories() {
+        let work_dir = TempDir::new().expect("sha256 work dir");
+        run_git_output(
+            Some(work_dir.path()),
+            &["init", "--object-format=sha256", "-b", "main"],
+            None,
+        )
+        .expect("init sha256 repo");
+
+        std::fs::write(work_dir.path().join("hello.txt"), "sha256 world\n").unwrap();
+        let st = status(work_dir.path()).expect("sha256 status");
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0].kind, FileChangeKind::Untracked);
+
+        stage_all(work_dir.path()).expect("sha256 stage");
+        let sha = commit(work_dir.path(), "SHA-256 commit", "Dev", "dev@example.com")
+            .expect("sha256 commit");
+        assert_eq!(sha.len(), 64);
+
+        let commits = list_commits(work_dir.path(), 5).expect("sha256 commits");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].message, "SHA-256 commit");
+
+        let branches = list_branches(work_dir.path()).expect("sha256 branches");
+        assert!(branches.iter().any(|b| b.name == "main" && b.is_head));
     }
 }
