@@ -1890,6 +1890,56 @@ fn render_settings(
                     });
                 }
             }
+
+            ui.add_space(12.0);
+            elevated_frame(theme).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("How to Get Your GitHub Token")
+                        .size(13.0)
+                        .strong()
+                        .color(theme.accent),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "1. Click 'Open GitHub Token Settings' below.\n2. Choose 'Generate new token (classic)' (or Fine-grained).\n3. Select scopes: repo, read:org (optional: delete_repo).\n4. Copy the ghp_... token, paste above, and click Connect Token.",
+                    )
+                    .size(11.5)
+                    .color(theme.text_secondary),
+                );
+                ui.add_space(4.0);
+                if link_action_button(ui, theme, "Open GitHub Token Settings >", true).clicked() {
+                    actions.push(UiAction::OpenUrl(
+                        "https://github.com/settings/tokens/new?description=QletManage&scopes=repo,read:org".to_string(),
+                    ));
+                }
+            });
+
+            ui.add_space(8.0);
+            elevated_frame(theme).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("How to Get Your VirusTotal API Key")
+                        .size(13.0)
+                        .strong()
+                        .color(theme.info),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "1. Sign in or create a free account at virustotal.com.\n2. Open your Profile -> API Key page using the link below.\n3. Copy your v3 API key, paste it on the right, and click Save VT Key.",
+                    )
+                    .size(11.5)
+                    .color(theme.text_secondary),
+                );
+                ui.add_space(4.0);
+                if link_action_button(ui, theme, "Open VirusTotal API Key Page >", true).clicked() {
+                    actions.push(UiAction::OpenUrl(
+                        "https://www.virustotal.com/gui/my-apikey".to_string(),
+                    ));
+                }
+            });
         });
 
         card_frame(&mut cols[1], theme, |ui| {
@@ -2399,11 +2449,20 @@ fn render_modals(
                 });
 
                 ui.add_space(10.0);
-                ui.label(
-                    RichText::new("GitHub Token (optional):")
-                        .size(12.5)
-                        .color(theme.text_secondary),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("GitHub Token (optional):")
+                            .size(12.5)
+                            .color(theme.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if link_action_button(ui, theme, "Get Token >", true).clicked() {
+                            actions.push(UiAction::OpenUrl(
+                                "https://github.com/settings/tokens/new?description=QletManage&scopes=repo,read:org".to_string(),
+                            ));
+                        }
+                    });
+                });
                 styled_text_input(
                     ui,
                     theme,
@@ -2414,11 +2473,20 @@ fn render_modals(
                 );
 
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new("VirusTotal API Key (optional):")
-                        .size(12.5)
-                        .color(theme.text_secondary),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("VirusTotal API Key (optional):")
+                            .size(12.5)
+                            .color(theme.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if link_action_button(ui, theme, "Get VT Key >", true).clicked() {
+                            actions.push(UiAction::OpenUrl(
+                                "https://www.virustotal.com/gui/my-apikey".to_string(),
+                            ));
+                        }
+                    });
+                });
                 styled_text_input(
                     ui,
                     theme,
