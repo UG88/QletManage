@@ -1,11 +1,15 @@
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
+
 [Setup]
 AppId={{8D7B2B14-6A49-4F0F-9D6E-QLETMANAGE01}}
 AppName=QletManage
-AppVersion=0.1.0
+AppVersion={#MyAppVersion}
 AppPublisher=QletManage Contributors
 DefaultDirName={autopf}\QletManage
 DefaultGroupName=QletManage
-OutputBaseFilename=QletManage-0.1.0-Setup
+OutputBaseFilename=QletManage-{#MyAppVersion}-Setup
 SetupIconFile=..\..\assets\icons\qletmanage.ico
 Compression=lzma2
 SolidCompression=yes

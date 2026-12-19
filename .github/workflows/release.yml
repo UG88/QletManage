@@ -15,17 +15,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release -p qletmanage-app
-      - name: Package portable ZIP
+      - name: Package Windows EXE & portable ZIP
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
-          Copy-Item target/release/qletmanage.exe dist/windows/
+          Copy-Item target/release/qletmanage.exe "dist/QletManage-${{ github.ref_name }}-windows-x86_64.exe"
+          Copy-Item target/release/qletmanage.exe dist/windows/qletmanage.exe
           Copy-Item LICENSE, README.md dist/windows/
           Compress-Archive -Path dist/windows/* -DestinationPath "dist/QletManage-${{ github.ref_name }}-windows-x86_64.zip"
       - name: Build Windows Installer (Inno Setup)
         shell: pwsh
         run: |
-          iscc packaging/windows/qletmanage-installer.iss
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+            $env:Path += ";C:\Program Files (x86)\Inno Setup 6"
+          }
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          iscc "/DMyAppVersion=$ver" packaging/windows/qletmanage-installer.iss
           Move-Item packaging/windows/Output/*.exe dist/
       - uses: actions/upload-artifact@v4
         with:
