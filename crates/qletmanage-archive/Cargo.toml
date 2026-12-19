@@ -1,0 +1,13 @@
+[package]
+name = "qletmanage-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qletmanage-core = { path = "../qletmanage-core" }
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

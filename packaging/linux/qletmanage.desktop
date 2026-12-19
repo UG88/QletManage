@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=QletManage
+Comment=Independent GitHub Repository, Git, Upload & Security Workspace
+Exec=qletmanage
+Icon=qletmanage
+Terminal=false
+Categories=Development;RevisionControl;
+StartupWMClass=qletmanage

@@ -1,0 +1,14 @@
+/target/
+/dist/
+/Output/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dmg
+*.deb
+*.AppImage
+.DS_Store
+Thumbs.db
+*.sqlite
+*.db
+.env

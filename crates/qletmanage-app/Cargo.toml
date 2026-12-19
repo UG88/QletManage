@@ -1,0 +1,34 @@
+[package]
+name = "qletmanage-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qletmanage"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+eframe.workspace = true
+egui.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+qletmanage-archive = { path = "../qletmanage-archive" }
+qletmanage-core = { path = "../qletmanage-core" }
+qletmanage-database = { path = "../qletmanage-database" }
+qletmanage-git = { path = "../qletmanage-git" }
+qletmanage-github = { path = "../qletmanage-github" }
+qletmanage-platform = { path = "../qletmanage-platform" }
+qletmanage-project-analyzer = { path = "../qletmanage-project-analyzer" }
+qletmanage-security = { path = "../qletmanage-security" }
+qletmanage-ui = { path = "../qletmanage-ui" }
+qletmanage-upload = { path = "../qletmanage-upload" }
+qletmanage-virustotal = { path = "../qletmanage-virustotal" }
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon = "0.19"

@@ -1,0 +1,12 @@
+[package]
+name = "qletmanage-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+directories.workspace = true
+keyring.workspace = true
+qletmanage-core = { path = "../qletmanage-core" }
+serde.workspace = true
+thiserror.workspace = true

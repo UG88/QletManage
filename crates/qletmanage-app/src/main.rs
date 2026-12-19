@@ -1,0 +1,1650 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use chrono::Utc;
+use eframe::egui;
+use qletmanage_core::{
+    ActivityRecord, AppearanceMode, AutomationRule, BranchInfo, CommitInfo, ConnectionState,
+    GitFileStatus, GitHubAccount, NavSection, NotificationItem, RepositorySummary, SecurityFinding,
+    Severity, UploadJob, UploadJobState, VirusTotalVerdict,
+};
+use qletmanage_database::Database;
+use qletmanage_github::GitHubClient;
+use qletmanage_platform::{
+    is_system_dark_mode, redact_secret, set_auto_startup, AppPaths, CredentialStore,
+};
+use qletmanage_project_analyzer::analyze_project;
+use qletmanage_security::{export_findings_markdown, scan_directory, ScanOptions};
+use qletmanage_ui::{render_app, AnalyzerDraftState, ToastMessage, UiAction, UiState};
+use qletmanage_upload::{copy_staged_to_repo, stage_inputs, ExclusionConfig, StagingSummary};
+use qletmanage_virustotal::VirusTotalClient;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tracing::{error, info};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{
+    Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
+
+enum AppEvent {
+    Toast {
+        title: String,
+        message: String,
+        is_error: bool,
+    },
+    AccountConnected(GitHubAccount),
+    AccountConnectFailed(String),
+    RepositoriesLoaded(Vec<RepositorySummary>),
+    RepositoriesFailed(String),
+    RepositoryCreated(RepositorySummary),
+    RepositoryDeleted(String),
+    StagingReady(StagingSummary),
+    UploadJobUpdated(UploadJob),
+    GitRefreshed {
+        repo_path: PathBuf,
+        statuses: Vec<GitFileStatus>,
+        diff_text: String,
+        branches: Vec<BranchInfo>,
+        commits: Vec<CommitInfo>,
+    },
+    RemoteCommitVerified(String),
+    SecurityScanFinished(Vec<SecurityFinding>),
+    SecurityScanFailed(String),
+    VirusTotalResult(VirusTotalVerdict),
+    ProjectAnalyzed(AnalyzerDraftState),
+    UpdateCheckResult {
+        message: String,
+        release_url: Option<String>,
+    },
+    ActivityLogged(ActivityRecord),
+}
+
+static QUITTING: AtomicBool = AtomicBool::new(false);
+static IS_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn win32_set_window_visible(visible: bool) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+        fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(h_wnd: isize) -> i32;
+    }
+    let title: Vec<u16> = "QletManage\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd != 0 {
+            if visible {
+                ShowWindow(hwnd, 9); // SW_RESTORE
+                SetForegroundWindow(hwnd);
+            } else {
+                ShowWindow(hwnd, 0); // SW_HIDE
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn win32_set_window_visible(_visible: bool) {}
+
+enum TrayAction {
+    Show,
+    Hide,
+    OpenNav(NavSection),
+    SyncRepos,
+    CheckUpdates,
+    Quit,
+}
+
+struct TrayState {
+    _tray: TrayIcon,
+    toggle_item: MenuItem,
+    rx: Receiver<TrayAction>,
+}
+
+struct QletManageApp {
+    state: UiState,
+    db: Database,
+    paths: AppPaths,
+    runtime: tokio::runtime::Runtime,
+    tx: Sender<AppEvent>,
+    rx: Receiver<AppEvent>,
+    last_staging: Option<StagingSummary>,
+    toast_seq: u64,
+    tray: Option<TrayState>,
+    quitting: bool,
+}
+
+impl QletManageApp {
+    fn new() -> anyhow::Result<Self> {
+        let paths = AppPaths::discover()?;
+        let db = Database::open(&paths.db_path)?;
+        let mut settings = db.load_settings()?;
+        if settings.staging_dir.as_os_str().is_empty() {
+            settings.staging_dir = paths.default_staging_dir.clone();
+        }
+
+        let mut state = UiState::new(settings);
+        state.system_is_dark = is_system_dark_mode();
+        state.accounts = db.list_accounts()?;
+        state.activities = db.list_activity(100)?;
+        state.security_findings = db.list_findings(200)?;
+
+        let mut rules = db.list_automation_rules()?;
+        if rules.is_empty() {
+            let default_rule = AutomationRule {
+                id: "default-preflight".to_string(),
+                name: "Pre-Upload Safety Check".to_string(),
+                enabled: true,
+                trigger: "On Stage / Drop".to_string(),
+                run_secret_scan: true,
+                run_vt_hash_lookup: false,
+                auto_generate_gitignore: true,
+                max_file_size_mb: 95,
+            };
+            let _ = db.save_automation_rule(&default_rule);
+            rules.push(default_rule);
+        }
+        state.automation_rules = rules;
+
+        if state.active_account().is_some() {
+            state.connection_state = ConnectionState::Online;
+        }
+
+        let runtime = tokio::runtime::Runtime::new()?;
+        let (tx, rx) = mpsc::channel();
+
+        let app = Self {
+            state,
+            db,
+            paths,
+            runtime,
+            tx,
+            rx,
+            last_staging: None,
+            toast_seq: 0,
+            tray: None,
+            quitting: false,
+        };
+
+        if app.state.active_account().is_some() {
+            app.dispatch_refresh_repos();
+        }
+
+        Ok(app)
+    }
+
+    fn next_id(prefix: &str) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{prefix}-{nanos}")
+    }
+
+    fn push_toast(&mut self, title: impl Into<String>, message: impl Into<String>, is_error: bool) {
+        self.toast_seq += 1;
+        self.state.toasts.push(ToastMessage {
+            id: self.toast_seq,
+            title: title.into(),
+            message: message.into(),
+            is_error,
+        });
+    }
+
+    fn log_activity(&self, kind: &str, summary: &str, detail: &str, status: &str) {
+        let rec = ActivityRecord {
+            id: Self::next_id("act"),
+            kind: kind.to_string(),
+            summary: summary.to_string(),
+            detail: detail.to_string(),
+            status: status.to_string(),
+            timestamp: Utc::now(),
+        };
+        let _ = self.db.insert_activity(&rec);
+        let _ = self.tx.send(AppEvent::ActivityLogged(rec));
+    }
+
+    fn active_github_token(&self) -> Option<String> {
+        let acc = self.state.active_account()?;
+        CredentialStore::get_github_token(&acc.id).ok().flatten()
+    }
+
+    fn dispatch_refresh_repos(&self) {
+        let Some(token) = self.active_github_token() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        self.runtime.spawn(async move {
+            match GitHubClient::new(token) {
+                Ok(client) => match client.list_repositories(50).await {
+                    Ok(repos) => {
+                        let _ = tx.send(AppEvent::RepositoriesLoaded(repos));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::RepositoriesFailed(e.to_string()));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(AppEvent::RepositoriesFailed(e.to_string()));
+                }
+            }
+        });
+    }
+
+    fn handle_action(&mut self, action: UiAction, ctx: &egui::Context) {
+        match action {
+            UiAction::Navigate(_) => {}
+            UiAction::ConnectGitHubToken { token } => {
+                info!("Connecting GitHub account ({})", redact_secret(&token));
+                self.state.connection_state = ConnectionState::Authenticating;
+                let tx = self.tx.clone();
+                let db = self.db.clone();
+                self.runtime.spawn(async move {
+                    match GitHubClient::new(token.clone()) {
+                        Ok(client) => match client.verify_account().await {
+                            Ok(acc) => {
+                                if let Err(e) = CredentialStore::set_github_token(&acc.id, &token) {
+                                    let _ = tx.send(AppEvent::Toast {
+                                        title: "Keychain Error".into(),
+                                        message: e.to_string(),
+                                        is_error: true,
+                                    });
+                                    return;
+                                }
+                                let _ = db.upsert_account(&acc);
+                                let _ = tx.send(AppEvent::AccountConnected(acc));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::AccountConnectFailed(e.to_string()));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::AccountConnectFailed(e.to_string()));
+                        }
+                    }
+                });
+            }
+            UiAction::SwitchGitHubAccount { account_id } => {
+                if let Err(e) = self.db.set_active_account(&account_id) {
+                    self.push_toast("Account Switch Failed", e.to_string(), true);
+                } else if let Ok(accs) = self.db.list_accounts() {
+                    self.state.accounts = accs;
+                    self.state.connection_state = ConnectionState::Online;
+                    self.dispatch_refresh_repos();
+                }
+            }
+            UiAction::RemoveGitHubAccount { account_id } => {
+                let _ = CredentialStore::delete_github_token(&account_id);
+                let _ = self.db.delete_account(&account_id);
+                self.state.accounts = self.db.list_accounts().unwrap_or_default();
+                if self.state.active_account().is_none() {
+                    self.state.connection_state = ConnectionState::Offline;
+                    self.state.repositories.clear();
+                }
+            }
+            UiAction::RefreshRepositories => {
+                self.state.repos_loading = true;
+                self.state.repos_error = None;
+                self.dispatch_refresh_repos();
+            }
+            UiAction::CreateRepository(req) => {
+                let Some(token) = self.active_github_token() else {
+                    self.push_toast("GitHub Required", "Connect a GitHub account first.", true);
+                    return;
+                };
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    match GitHubClient::new(token) {
+                        Ok(client) => match client.create_repository(&req).await {
+                            Ok(repo) => {
+                                let _ = tx.send(AppEvent::RepositoryCreated(repo));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "Create Repo Failed".into(),
+                                    message: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        },
+                        Err(e) => error!("GitHub client init failed: {e}"),
+                    }
+                });
+            }
+            UiAction::CloneRepository { repo } => {
+                let Some(dest) = rfd::FileDialog::new()
+                    .set_title(format!("Clone {}", repo.full_name))
+                    .pick_folder()
+                else {
+                    return;
+                };
+                let target_dir = dest.join(&repo.name);
+                let token = self.active_github_token();
+                let tx = self.tx.clone();
+                let clone_url = repo.clone_url.clone();
+                let full_name = repo.full_name.clone();
+                std::thread::spawn(move || {
+                    match qletmanage_git::clone_repo(&clone_url, &target_dir, token.as_deref()) {
+                        Ok(()) => {
+                            let _ = tx.send(AppEvent::Toast {
+                                title: "Clone Complete".into(),
+                                message: format!("Cloned {full_name}"),
+                                is_error: false,
+                            });
+                            if let Ok(bundle) = load_git_bundle(&target_dir, false) {
+                                let _ = tx.send(bundle);
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Toast {
+                                title: "Clone Failed".into(),
+                                message: e.to_string(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                });
+            }
+            UiAction::DeleteRepository { owner, repo } => {
+                let Some(token) = self.active_github_token() else {
+                    return;
+                };
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    if let Ok(client) = GitHubClient::new(token) {
+                        match client.delete_repository(&owner, &repo).await {
+                            Ok(()) => {
+                                let _ =
+                                    tx.send(AppEvent::RepositoryDeleted(format!("{owner}/{repo}")));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "Delete Failed".into(),
+                                    message: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+            UiAction::PickUploadFolder => {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.stage_paths(vec![folder]);
+                }
+            }
+            UiAction::PickUploadZip => {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("ZIP Archives", &["zip"])
+                    .pick_file()
+                {
+                    self.stage_paths(vec![file]);
+                }
+            }
+            UiAction::PickUploadFiles => {
+                if let Some(files) = rfd::FileDialog::new().pick_files() {
+                    self.stage_paths(files);
+                }
+            }
+            UiAction::StageDroppedPaths(paths) => {
+                self.stage_paths(paths);
+            }
+            UiAction::ClearStagedUpload => {
+                self.state.staged_items.clear();
+                self.state.staging_root = None;
+                self.last_staging = None;
+            }
+            UiAction::RunUploadSecurityPreflight => {
+                if let Some(root) = self.state.staging_root.clone() {
+                    self.run_security_scan(root);
+                }
+            }
+            UiAction::StartUploadAndPush {
+                repo_full_name,
+                branch,
+                commit_message,
+                conflict_policy,
+                create_new_repo,
+            } => {
+                let Some(staging) = self.last_staging.clone() else {
+                    self.push_toast(
+                        "Nothing Staged",
+                        "Stage files or a ZIP archive first.",
+                        true,
+                    );
+                    return;
+                };
+                let Some(token) = self.active_github_token() else {
+                    self.push_toast("GitHub Required", "Connect a GitHub account first.", true);
+                    return;
+                };
+                let Some(acc) = self.state.active_account().cloned() else {
+                    return;
+                };
+                self.state.upload_busy = true;
+                let tx = self.tx.clone();
+                let total_files = staging.included_count;
+                let total_bytes = staging.included_bytes;
+                let work_base = self.paths.cache_dir.join("upload_repos");
+
+                self.runtime.spawn(async move {
+                    let mut job = UploadJob {
+                        id: QletManageApp::next_id("job"),
+                        title: format!("Upload to {repo_full_name}"),
+                        destination_repo: repo_full_name.clone(),
+                        destination_branch: branch.clone(),
+                        total_files,
+                        processed_files: 0,
+                        total_bytes,
+                        transferred_bytes: 0,
+                        bytes_per_sec: None,
+                        eta_seconds: None,
+                        state: UploadJobState::Preparing,
+                        error_message: None,
+                        commit_sha: None,
+                        created_at: Utc::now(),
+                        updated_at: Utc::now(),
+                    };
+                    let _ = tx.send(AppEvent::UploadJobUpdated(job.clone()));
+
+                    let client = match GitHubClient::new(token.clone()) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            job.state = UploadJobState::Failed;
+                            job.error_message = Some(e.to_string());
+                            let _ = tx.send(AppEvent::UploadJobUpdated(job));
+                            return;
+                        }
+                    };
+
+                    let repo = if let Some(req) = create_new_repo {
+                        match client.create_repository(&req).await {
+                            Ok(r) => {
+                                let _ = tx.send(AppEvent::RepositoryCreated(r.clone()));
+                                r
+                            }
+                            Err(e) => {
+                                job.state = UploadJobState::Failed;
+                                job.error_message = Some(e.to_string());
+                                let _ = tx.send(AppEvent::UploadJobUpdated(job));
+                                return;
+                            }
+                        }
+                    } else {
+                        let repos = client.list_repositories(100).await.unwrap_or_default();
+                        match repos.into_iter().find(|r| r.full_name == repo_full_name) {
+                            Some(r) => r,
+                            None => {
+                                job.state = UploadJobState::Failed;
+                                job.error_message = Some("Destination repository not found".into());
+                                let _ = tx.send(AppEvent::UploadJobUpdated(job));
+                                return;
+                            }
+                        }
+                    };
+
+                    let repo_dir = work_base.join(&repo.owner).join(&repo.name);
+                    if repo_dir.exists() {
+                        let _ = std::fs::remove_dir_all(&repo_dir);
+                    }
+                    let _ = std::fs::create_dir_all(&work_base);
+
+                    if qletmanage_git::clone_repo(&repo.clone_url, &repo_dir, Some(&token)).is_ok()
+                    {
+                        if let Err(e) =
+                            qletmanage_git::ensure_branch_checked_out(&repo_dir, &branch)
+                        {
+                            job.state = UploadJobState::Failed;
+                            job.error_message = Some(e.to_string());
+                            let _ = tx.send(AppEvent::UploadJobUpdated(job));
+                            return;
+                        }
+                    } else {
+                        let _ = qletmanage_git::init_repo(&repo_dir, Some(&branch));
+                        let _ = qletmanage_git::ensure_remote(&repo_dir, "origin", &repo.clone_url);
+                    }
+
+                    job.state = UploadJobState::Committing;
+                    let _ = tx.send(AppEvent::UploadJobUpdated(job.clone()));
+
+                    match copy_staged_to_repo(&staging, &repo_dir, conflict_policy) {
+                        Ok((copied, _skipped)) => {
+                            job.processed_files = copied;
+                            job.transferred_bytes = total_bytes;
+                        }
+                        Err(e) => {
+                            job.state = UploadJobState::Failed;
+                            job.error_message = Some(e.to_string());
+                            let _ = tx.send(AppEvent::UploadJobUpdated(job));
+                            return;
+                        }
+                    }
+
+                    if let Err(e) = qletmanage_git::stage_all(&repo_dir) {
+                        job.state = UploadJobState::Failed;
+                        job.error_message = Some(e.to_string());
+                        let _ = tx.send(AppEvent::UploadJobUpdated(job));
+                        return;
+                    }
+
+                    let email = format!("{}@users.noreply.github.com", acc.username);
+                    let sha = match qletmanage_git::commit(
+                        &repo_dir,
+                        &commit_message,
+                        &acc.username,
+                        &email,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            job.state = UploadJobState::Failed;
+                            job.error_message = Some(e.to_string());
+                            let _ = tx.send(AppEvent::UploadJobUpdated(job));
+                            return;
+                        }
+                    };
+
+                    job.state = UploadJobState::Pushing;
+                    let _ = tx.send(AppEvent::UploadJobUpdated(job.clone()));
+
+                    if let Err(e) =
+                        qletmanage_git::push_branch(&repo_dir, "origin", &branch, Some(&token))
+                    {
+                        job.state = UploadJobState::Failed;
+                        job.error_message = Some(e.to_string());
+                        let _ = tx.send(AppEvent::UploadJobUpdated(job));
+                        return;
+                    }
+
+                    job.state = UploadJobState::Verifying;
+                    let _ = tx.send(AppEvent::UploadJobUpdated(job.clone()));
+
+                    match client
+                        .verify_remote_commit(&repo.owner, &repo.name, &sha)
+                        .await
+                    {
+                        Ok(verified) => {
+                            job.commit_sha = Some(verified.sha);
+                            job.state = UploadJobState::Completed;
+                            job.updated_at = Utc::now();
+                            let _ = tx.send(AppEvent::UploadJobUpdated(job));
+                            let _ = tx.send(AppEvent::Toast {
+                                title: "Upload Verified".into(),
+                                message: format!("Pushed and verified on {}", repo.full_name),
+                                is_error: false,
+                            });
+                        }
+                        Err(e) => {
+                            job.commit_sha = Some(sha);
+                            job.state = UploadJobState::Completed;
+                            job.error_message = Some(format!("Pushed, remote verify note: {e}"));
+                            let _ = tx.send(AppEvent::UploadJobUpdated(job));
+                        }
+                    }
+                });
+            }
+            UiAction::PickGitRepoFolder => {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.state.active_git_repo_path = Some(folder.clone());
+                    self.refresh_git_repo(&folder);
+                }
+            }
+            UiAction::RefreshGitStatus => {
+                if let Some(p) = self.state.active_git_repo_path.clone() {
+                    self.refresh_git_repo(&p);
+                }
+            }
+            UiAction::StageGitFile { path } => {
+                if let Some(repo) = self.state.active_git_repo_path.clone() {
+                    let _ = qletmanage_git::stage_file(&repo, &path);
+                    self.refresh_git_repo(&repo);
+                }
+            }
+            UiAction::UnstageGitFile { path } => {
+                if let Some(repo) = self.state.active_git_repo_path.clone() {
+                    let _ = qletmanage_git::unstage_file(&repo, &path);
+                    self.refresh_git_repo(&repo);
+                }
+            }
+            UiAction::StageAllGitFiles => {
+                if let Some(repo) = self.state.active_git_repo_path.clone() {
+                    let _ = qletmanage_git::stage_all(&repo);
+                    self.refresh_git_repo(&repo);
+                }
+            }
+            UiAction::CommitGitChanges { message } => {
+                if let Some(repo) = self.state.active_git_repo_path.clone() {
+                    let name = self
+                        .state
+                        .active_account()
+                        .map(|a| a.username.clone())
+                        .unwrap_or_else(|| "QletManage User".to_string());
+                    let email = format!("{name}@users.noreply.github.com");
+                    match qletmanage_git::commit(&repo, &message, &name, &email) {
+                        Ok(sha) => {
+                            self.state.git_commit_message.clear();
+                            let short: String = sha.chars().take(7).collect();
+                            self.push_toast("Committed", format!("Created {short}"), false);
+                            self.log_activity("git", "Committed changes", &sha, "success");
+                            self.refresh_git_repo(&repo);
+                        }
+                        Err(e) => self.push_toast("Commit Failed", e.to_string(), true),
+                    }
+                }
+            }
+            UiAction::FetchGitRemote => {
+                if let Some(repo) = self.state.active_git_repo_path.clone() {
+                    let tok = self.active_github_token();
+                    match qletmanage_git::fetch_remote(&repo, "origin", tok.as_deref()) {
+                        Ok(()) => {
+                            self.push_toast("Fetch Complete", "Fetched from origin", false);
+                            self.refresh_git_repo(&repo);
+                        }
+                        Err(e) => self.push_toast("Fetch Failed", e.to_string(), true),
+                    }
+                }
+            }
+            UiAction::PullGitRemote => {
+                if let Some(repo) = self.state.active_git_repo_path.clone() {
+                    let tok = self.active_github_token();
+                    let branch = self
+                        .state
+                        .git_branches
+                        .iter()
+                        .find(|b| b.is_head)
+                        .map(|b| b.name.clone())
+                        .unwrap_or_else(|| "main".to_string());
+                    match qletmanage_git::pull_fast_forward(
+                        &repo,
+                        "origin",
+                        &branch,
+                        tok.as_deref(),
+                    ) {
+                        Ok(()) => {
+                            self.push_toast("Pull Complete", format!("Updated {branch}"), false);
+                            self.refresh_git_repo(&repo);
+                        }
+                        Err(e) => self.push_toast("Pull Failed", e.to_string(), true),
+                    }
+                }
+            }
+            UiAction::PushGitRemote => {
+                if let Some(repo) = self.state.active_git_repo_path.clone() {
+                    let tok = self.active_github_token();
+                    let branch = self
+                        .state
+                        .git_branches
+                        .iter()
+                        .find(|b| b.is_head)
+                        .map(|b| b.name.clone())
+                        .unwrap_or_else(|| "main".to_string());
+                    match qletmanage_git::push_branch(&repo, "origin", &branch, tok.as_deref()) {
+                        Ok(()) => {
+                            self.push_toast("Push Complete", format!("Pushed {branch}"), false);
+                            self.log_activity("git", "Pushed branch", &branch, "success");
+                        }
+                        Err(e) => self.push_toast("Push Failed", e.to_string(), true),
+                    }
+                }
+            }
+            UiAction::CreateGitBranch { name } => {
+                if let Some(repo) = self.state.active_git_repo_path.clone() {
+                    match qletmanage_git::create_and_checkout_branch(&repo, &name) {
+                        Ok(()) => {
+                            self.state.new_branch_name.clear();
+                            self.refresh_git_repo(&repo);
+                        }
+                        Err(e) => self.push_toast("Branch Failed", e.to_string(), true),
+                    }
+                }
+            }
+            UiAction::CheckoutGitBranch { name } => {
+                if let Some(repo) = self.state.active_git_repo_path.clone() {
+                    match qletmanage_git::checkout_branch(&repo, &name) {
+                        Ok(()) => self.refresh_git_repo(&repo),
+                        Err(e) => self.push_toast("Checkout Failed", e.to_string(), true),
+                    }
+                }
+            }
+            UiAction::VerifyRemoteCommit { sha } => {
+                let Some(token) = self.active_github_token() else {
+                    self.push_toast("GitHub Required", "Connect GitHub first.", true);
+                    return;
+                };
+                let Some(repo) = self
+                    .state
+                    .repositories
+                    .get(self.state.upload_repo_idx)
+                    .cloned()
+                else {
+                    self.push_toast("Select Repo", "Select a repository first.", true);
+                    return;
+                };
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    if let Ok(client) = GitHubClient::new(token) {
+                        match client
+                            .verify_remote_commit(&repo.owner, &repo.name, &sha)
+                            .await
+                        {
+                            Ok(c) => {
+                                let _ = tx.send(AppEvent::RemoteCommitVerified(c.short_sha));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "Verify Failed".into(),
+                                    message: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+            UiAction::RunLocalSecurityScan { path } => self.run_security_scan(path),
+            UiAction::RunVirusTotalHashLookup { sha256, .. } => {
+                let Ok(Some(vt_key)) = CredentialStore::get_virustotal_key() else {
+                    self.push_toast(
+                        "VirusTotal Key Missing",
+                        "Configure your VirusTotal API key in Settings.",
+                        true,
+                    );
+                    return;
+                };
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    match VirusTotalClient::new(&vt_key) {
+                        Ok(vt) => match vt.lookup_hash(&sha256).await {
+                            Ok(verdict) => {
+                                let _ = tx.send(AppEvent::VirusTotalResult(verdict));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "VirusTotal Error".into(),
+                                    message: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        },
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Toast {
+                                title: "VirusTotal Key Error".into(),
+                                message: e.to_string(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                });
+            }
+            UiAction::SubmitFileToVirusTotalWithConsent { path, has_secrets } => {
+                if has_secrets {
+                    self.push_toast(
+                        "Upload Blocked",
+                        "File contains detected secrets. Remove secrets before submitting to VirusTotal.",
+                        true,
+                    );
+                    return;
+                }
+                if !self.state.settings.allow_vt_file_upload_with_prompt {
+                    self.push_toast(
+                        "Upload Disabled",
+                        "VirusTotal file upload is disabled in Settings.",
+                        true,
+                    );
+                    return;
+                }
+                let Ok(Some(vt_key)) = CredentialStore::get_virustotal_key() else {
+                    self.push_toast(
+                        "VirusTotal Key Missing",
+                        "Configure your VirusTotal API key in Settings.",
+                        true,
+                    );
+                    return;
+                };
+                let tx = self.tx.clone();
+                let db = self.db.clone();
+                self.runtime.spawn(async move {
+                    match VirusTotalClient::new(&vt_key) {
+                        Ok(vt) => match vt.submit_file_with_consent(&path, true).await {
+                            Ok(analysis_id) => {
+                                let rec = ActivityRecord {
+                                    id: QletManageApp::next_id("act"),
+                                    kind: "security".to_string(),
+                                    summary: "Submitted file to VirusTotal".to_string(),
+                                    detail: format!(
+                                        "{} (analysis {})",
+                                        path.display(),
+                                        analysis_id
+                                    ),
+                                    status: "success".to_string(),
+                                    timestamp: Utc::now(),
+                                };
+                                let _ = db.insert_activity(&rec);
+                                let _ = tx.send(AppEvent::ActivityLogged(rec));
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "VirusTotal Submitted".into(),
+                                    message: format!("Analysis queued: {analysis_id}"),
+                                    is_error: false,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "VirusTotal Upload Failed".into(),
+                                    message: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        },
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Toast {
+                                title: "VirusTotal Key Error".into(),
+                                message: e.to_string(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                });
+            }
+            UiAction::ExportSecurityReport => {
+                if let Some(save_path) = rfd::FileDialog::new()
+                    .set_file_name("qletmanage-security-report.md")
+                    .save_file()
+                {
+                    let md = export_findings_markdown(&self.state.security_findings);
+                    if let Err(e) = std::fs::write(&save_path, md) {
+                        self.push_toast("Export Failed", e.to_string(), true);
+                    } else {
+                        self.push_toast("Report Exported", save_path.display().to_string(), false);
+                    }
+                }
+            }
+            UiAction::PickAnalyzerFolder => {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.run_project_analysis(folder);
+                }
+            }
+            UiAction::RunProjectAnalysis { path } => self.run_project_analysis(path),
+            UiAction::SaveAnalyzerFile { path, content } => {
+                if let Err(e) = std::fs::write(&path, content) {
+                    self.push_toast("Save Failed", e.to_string(), true);
+                } else {
+                    self.push_toast("Saved", path.display().to_string(), false);
+                }
+            }
+            UiAction::SaveVirusTotalKey { api_key } => {
+                match CredentialStore::set_virustotal_key(&api_key) {
+                    Ok(()) => {
+                        self.state.settings.virustotal_configured = true;
+                        let _ = self.db.save_settings(&self.state.settings);
+                        self.push_toast("VirusTotal Saved", "API key stored in OS keyring.", false);
+                    }
+                    Err(e) => self.push_toast("Keyring Error", e.to_string(), true),
+                }
+            }
+            UiAction::DeleteVirusTotalKey => {
+                let _ = CredentialStore::delete_virustotal_key();
+                self.state.settings.virustotal_configured = false;
+                let _ = self.db.save_settings(&self.state.settings);
+                self.push_toast("VirusTotal Removed", "API key cleared.", false);
+            }
+            UiAction::SaveSettings(settings) => {
+                self.state.settings = settings.clone();
+                self.state.staging_dir_input = settings.staging_dir.display().to_string();
+                if let Err(e) = self.db.save_settings(&settings) {
+                    self.push_toast("Save Settings Failed", e.to_string(), true);
+                } else {
+                    self.push_toast("Settings Saved", "Preferences updated.", false);
+                }
+            }
+            UiAction::PickStagingFolder => {
+                if let Some(folder) = rfd::FileDialog::new()
+                    .set_title("Select Staging Directory")
+                    .pick_folder()
+                {
+                    self.state.settings.staging_dir = folder.clone();
+                    self.state.staging_dir_input = folder.display().to_string();
+                    let _ = self.db.save_settings(&self.state.settings);
+                    self.push_toast(
+                        "Staging Directory Updated",
+                        folder.display().to_string(),
+                        false,
+                    );
+                }
+            }
+            UiAction::SetAutoStartup(enabled) => {
+                match set_auto_startup(enabled) {
+                    Ok(()) => {
+                        self.state.settings.launch_at_startup = enabled;
+                        let _ = self.db.save_settings(&self.state.settings);
+                        self.push_toast(
+                            "Startup Updated",
+                            if enabled {
+                                "QletManage will launch at system startup."
+                            } else {
+                                "Auto-startup disabled."
+                            },
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        self.state.settings.launch_at_startup = !enabled;
+                        self.push_toast("Startup Error", e.to_string(), true);
+                    }
+                }
+            }
+            UiAction::HideToTray => {
+                IS_HIDDEN.store(true, Ordering::SeqCst);
+                if let Some(tray) = &self.tray {
+                    tray.toggle_item.set_text("Show QletManage");
+                }
+                win32_set_window_visible(false);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            UiAction::UninstallApp { remove_all_data } => {
+                let _ = set_auto_startup(false);
+                if remove_all_data {
+                    for acc in &self.state.accounts {
+                        let _ = CredentialStore::delete_github_token(&acc.id);
+                    }
+                    let _ = CredentialStore::delete_virustotal_key();
+                    let _ = std::fs::remove_dir_all(&self.state.settings.staging_dir);
+                    let _ = std::fs::remove_dir_all(&self.paths.cache_dir);
+                    let _ = std::fs::remove_dir_all(&self.paths.config_dir);
+                    let _ = std::fs::remove_dir_all(&self.paths.data_dir);
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        let unins = dir.join("unins000.exe");
+                        if unins.exists() {
+                            let _ = std::process::Command::new(unins).spawn();
+                        }
+                    }
+                }
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            UiAction::ToggleTheme => {
+                self.state.system_is_dark = is_system_dark_mode();
+                self.state.settings.appearance_mode = match self.state.settings.appearance_mode {
+                    AppearanceMode::System => AppearanceMode::Light,
+                    AppearanceMode::Light => AppearanceMode::Dark,
+                    AppearanceMode::Dark => AppearanceMode::System,
+                };
+                let _ = self.db.save_settings(&self.state.settings);
+            }
+            UiAction::OpenInExplorer(path) => {
+                let _ = std::fs::create_dir_all(&path);
+                let res = if cfg!(target_os = "windows") {
+                    std::process::Command::new("explorer").arg(&path).spawn()
+                } else if cfg!(target_os = "macos") {
+                    std::process::Command::new("open").arg(&path).spawn()
+                } else {
+                    std::process::Command::new("xdg-open").arg(&path).spawn()
+                };
+                if let Err(e) = res {
+                    self.push_toast("Open Folder Failed", e.to_string(), true);
+                }
+            }
+            UiAction::OpenUrl(url) => {
+                let res = if cfg!(target_os = "windows") {
+                    std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &url])
+                        .spawn()
+                } else if cfg!(target_os = "macos") {
+                    std::process::Command::new("open").arg(&url).spawn()
+                } else {
+                    std::process::Command::new("xdg-open").arg(&url).spawn()
+                };
+                if let Err(e) = res {
+                    self.push_toast("Open Browser Failed", e.to_string(), true);
+                }
+            }
+            UiAction::ToggleGitDiffStaged(staged) => {
+                if let Some(repo) = self.state.active_git_repo_path.clone() {
+                    if let Ok(diff) = qletmanage_git::diff_text(&repo, staged) {
+                        self.state.git_diff_text = diff;
+                    }
+                }
+            }
+            UiAction::SuggestCommitMessage { for_upload } => {
+                if for_upload {
+                    let files: Vec<&str> = self
+                        .state
+                        .staged_items
+                        .iter()
+                        .filter(|i| !i.excluded)
+                        .map(|i| i.relative_path.as_str())
+                        .collect();
+                    let msg = if files.is_empty() {
+                        "chore: update project files".to_string()
+                    } else if files.len() == 1 {
+                        format!("feat: add {}", files[0])
+                    } else {
+                        format!(
+                            "feat: publish {} project files ({}, ...)",
+                            files.len(),
+                            files[0]
+                        )
+                    };
+                    self.state.upload_commit_msg = msg;
+                } else {
+                    let staged: Vec<&str> = self
+                        .state
+                        .git_statuses
+                        .iter()
+                        .filter(|s| s.staged)
+                        .map(|s| s.path.as_str())
+                        .collect();
+                    let msg = if staged.is_empty() {
+                        "chore: update workspace".to_string()
+                    } else if staged.len() == 1 {
+                        format!("chore: update {}", staged[0])
+                    } else {
+                        format!("feat: update {} files ({}, ...)", staged.len(), staged[0])
+                    };
+                    self.state.git_commit_message = msg;
+                }
+            }
+            UiAction::SaveAutomationRule(rule) => {
+                if let Err(e) = self.db.save_automation_rule(&rule) {
+                    self.push_toast("Save Rule Failed", e.to_string(), true);
+                } else {
+                    if let Some(existing) = self
+                        .state
+                        .automation_rules
+                        .iter_mut()
+                        .find(|r| r.id == rule.id)
+                    {
+                        *existing = rule.clone();
+                    } else {
+                        self.state.automation_rules.push(rule.clone());
+                    }
+                    self.push_toast("Rule Saved", rule.name, false);
+                }
+            }
+            UiAction::CheckForUpdates => {
+                let tx = self.tx.clone();
+                let repo_slug = self.state.settings.update_repo.clone();
+                self.state.update_status_text = Some("Checking GitHub Releases...".to_string());
+                self.state.update_release_url = None;
+                self.runtime.spawn(async move {
+                    let (owner, repo) = repo_slug.split_once('/').unwrap_or(("ug88", "QletManage"));
+                    let current = env!("CARGO_PKG_VERSION");
+                    match qletmanage_github::check_latest_release(
+                        "https://api.github.com",
+                        owner,
+                        repo,
+                        current,
+                    )
+                    .await
+                    {
+                        Ok(info) => {
+                            let msg = if info.update_available {
+                                format!(
+                                    "Update available: {} (current v{current}) — {}",
+                                    info.latest_tag, info.release_name
+                                )
+                            } else {
+                                format!("QletManage v{current} is up to date ({})", info.release_name)
+                            };
+                            let _ = tx.send(AppEvent::UpdateCheckResult {
+                                message: msg,
+                                release_url: Some(info.html_url),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::UpdateCheckResult {
+                                message: format!("Update check failed: {e}"),
+                                release_url: None,
+                            });
+                        }
+                    }
+                });
+            }
+            UiAction::CompleteOnboarding { .. } => {
+                self.state.settings.first_run_completed = true;
+                let _ = self.db.save_settings(&self.state.settings);
+            }
+            UiAction::MarkAllNotificationsRead => {
+                for n in &mut self.state.notifications {
+                    n.read = true;
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn stage_paths(&mut self, paths: Vec<PathBuf>) {
+        self.state.staging_busy = true;
+        let staging_dir = self.state.settings.staging_dir.join(Self::next_id("stage"));
+        let ex = ExclusionConfig {
+            max_file_size_bytes: self.state.settings.max_file_size_mb * 1024 * 1024,
+            ..Default::default()
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match stage_inputs(&paths, &staging_dir, &ex) {
+            Ok(summary) => {
+                let _ = tx.send(AppEvent::StagingReady(summary));
+            }
+            Err(e) => {
+                let _ = tx.send(AppEvent::Toast {
+                    title: "Staging Failed".into(),
+                    message: e.to_string(),
+                    is_error: true,
+                });
+            }
+        });
+    }
+
+    fn refresh_git_repo(&self, repo_path: &PathBuf) {
+        let p = repo_path.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match load_git_bundle(&p, false) {
+            Ok(ev) => {
+                let _ = tx.send(ev);
+            }
+            Err(e) => {
+                let _ = tx.send(AppEvent::Toast {
+                    title: "Git Error".into(),
+                    message: e.to_string(),
+                    is_error: true,
+                });
+            }
+        });
+    }
+
+    fn run_security_scan(&mut self, path: PathBuf) {
+        self.state.security_busy = true;
+        let opts = ScanOptions {
+            max_file_size_bytes: self.state.settings.max_file_size_mb * 1024 * 1024,
+            ..Default::default()
+        };
+        let tx = self.tx.clone();
+        let db = self.db.clone();
+        std::thread::spawn(move || match scan_directory(&path, &opts) {
+            Ok(findings) => {
+                for f in &findings {
+                    let _ = db.save_finding(f);
+                }
+                let _ = tx.send(AppEvent::SecurityScanFinished(findings));
+            }
+            Err(e) => {
+                let _ = tx.send(AppEvent::SecurityScanFailed(e.to_string()));
+            }
+        });
+    }
+
+    fn run_project_analysis(&self, path: PathBuf) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match analyze_project(&path) {
+            Ok(res) => {
+                let _ = tx.send(AppEvent::ProjectAnalyzed(AnalyzerDraftState {
+                    target_dir: path.display().to_string(),
+                    project_name: res.project_name,
+                    ecosystems: res
+                        .ecosystems
+                        .iter()
+                        .map(|e| e.label().to_string())
+                        .collect(),
+                    manifests: res.manifests,
+                    generated_folders: res.generated_folders,
+                    has_git: res.has_git,
+                    has_readme: res.has_readme,
+                    has_license: res.has_license,
+                    has_gitignore: res.has_gitignore,
+                    total_files: res.total_files,
+                    total_bytes: res.total_bytes,
+                    gitignore_draft: res.suggested_gitignore,
+                    readme_draft: res.suggested_readme,
+                }));
+            }
+            Err(e) => {
+                let _ = tx.send(AppEvent::Toast {
+                    title: "Analysis Failed".into(),
+                    message: e.to_string(),
+                    is_error: true,
+                });
+            }
+        });
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                AppEvent::Toast {
+                    title,
+                    message,
+                    is_error,
+                } => {
+                    if is_error {
+                        self.state.staging_busy = false;
+                        self.state.security_busy = false;
+                        self.state.upload_busy = false;
+                    }
+                    self.push_toast(title, message, is_error);
+                }
+                AppEvent::AccountConnected(acc) => {
+                    self.state.accounts = self.db.list_accounts().unwrap_or_default();
+                    self.state.connection_state = ConnectionState::Online;
+                    self.push_toast(
+                        "GitHub Connected",
+                        format!("Signed in as @{}", acc.username),
+                        false,
+                    );
+                    self.log_activity(
+                        "github",
+                        "Connected GitHub account",
+                        &acc.username,
+                        "success",
+                    );
+                    self.dispatch_refresh_repos();
+                }
+                AppEvent::AccountConnectFailed(err) => {
+                    self.state.connection_state = if self.state.active_account().is_some() {
+                        ConnectionState::Online
+                    } else {
+                        ConnectionState::Error
+                    };
+                    self.push_toast("GitHub Auth Failed", err, true);
+                }
+                AppEvent::RepositoriesLoaded(repos) => {
+                    self.state.repos_loading = false;
+                    self.state.repositories = repos;
+                }
+                AppEvent::RepositoriesFailed(err) => {
+                    self.state.repos_loading = false;
+                    self.state.repos_error = Some(err);
+                }
+                AppEvent::RepositoryCreated(repo) => {
+                    self.push_toast("Repository Created", repo.full_name.clone(), false);
+                    self.log_activity("github", "Created repository", &repo.full_name, "success");
+                    self.state.repositories.insert(0, repo);
+                }
+                AppEvent::RepositoryDeleted(full_name) => {
+                    self.state.repositories.retain(|r| r.full_name != full_name);
+                    self.push_toast("Repository Deleted", full_name.clone(), false);
+                    self.log_activity("github", "Deleted repository", &full_name, "success");
+                }
+                AppEvent::StagingReady(summary) => {
+                    self.state.staging_busy = false;
+                    let staging_root = summary.staging_root.clone();
+                    self.state.staging_root = Some(staging_root.clone());
+                    self.state.staged_items = summary.items.clone();
+                    self.last_staging = Some(summary.clone());
+                    self.push_toast(
+                        "Files Staged",
+                        format!(
+                            "{} included, {} excluded",
+                            summary.included_count, summary.excluded_count
+                        ),
+                        false,
+                    );
+                    self.log_activity(
+                        "upload",
+                        "Staged upload items",
+                        &format!("{} files", summary.included_count),
+                        "success",
+                    );
+                    let auto_scan =
+                        self.state.automation_rules.iter().any(|r| {
+                            r.enabled && r.run_secret_scan && r.trigger == "On Stage / Drop"
+                        });
+                    if auto_scan {
+                        self.run_security_scan(staging_root);
+                    }
+                }
+                AppEvent::UploadJobUpdated(job) => {
+                    if matches!(
+                        job.state,
+                        UploadJobState::Completed
+                            | UploadJobState::Failed
+                            | UploadJobState::Cancelled
+                    ) {
+                        self.state.upload_busy = false;
+                    }
+                    self.state.active_upload_job = Some(job);
+                }
+                AppEvent::GitRefreshed {
+                    repo_path,
+                    statuses,
+                    diff_text,
+                    branches,
+                    commits,
+                } => {
+                    self.state.active_git_repo_path = Some(repo_path);
+                    self.state.git_statuses = statuses;
+                    self.state.git_diff_text = diff_text;
+                    self.state.git_branches = branches;
+                    self.state.git_commits = commits;
+                }
+                AppEvent::RemoteCommitVerified(short_sha) => {
+                    self.state.verified_remote_commit = Some(short_sha);
+                }
+                AppEvent::SecurityScanFinished(findings) => {
+                    self.state.security_busy = false;
+                    let count = findings.len();
+                    self.state.security_findings = findings;
+                    self.push_toast(
+                        "Security Scan Complete",
+                        format!("{count} finding(s) detected"),
+                        count > 0,
+                    );
+                    if count > 0 {
+                        self.state.notifications.insert(
+                            0,
+                            NotificationItem {
+                                id: Self::next_id("notif"),
+                                severity: Severity::High,
+                                title: "Security Scan Findings".into(),
+                                message: format!("{count} potential security item(s) flagged."),
+                                read: false,
+                                created_at: Utc::now(),
+                            },
+                        );
+                    }
+                }
+                AppEvent::SecurityScanFailed(err) => {
+                    self.state.security_busy = false;
+                    self.push_toast("Security Scan Failed", err, true);
+                }
+                AppEvent::VirusTotalResult(verdict) => {
+                    self.push_toast("VirusTotal Lookup", verdict.message.clone(), false);
+                    self.state.vt_verdicts.insert(0, verdict);
+                }
+                AppEvent::ProjectAnalyzed(draft) => {
+                    self.state.analyzer = draft;
+                    self.push_toast("Project Analyzed", "Drafts ready for review.", false);
+                }
+                AppEvent::UpdateCheckResult {
+                    message,
+                    release_url,
+                } => {
+                    self.state.update_status_text = Some(message);
+                    self.state.update_release_url = release_url;
+                }
+                AppEvent::ActivityLogged(rec) => {
+                    self.state.activities.insert(0, rec);
+                }
+            }
+        }
+    }
+}
+
+fn load_git_bundle(repo_path: &PathBuf, staged: bool) -> qletmanage_core::Result<AppEvent> {
+    let statuses = qletmanage_git::status(repo_path)?;
+    let diff_text = qletmanage_git::diff_text(repo_path, staged)?;
+    let branches = qletmanage_git::list_branches(repo_path)?;
+    let commits = qletmanage_git::list_commits(repo_path, 30)?;
+    Ok(AppEvent::GitRefreshed {
+        repo_path: repo_path.clone(),
+        statuses,
+        diff_text,
+        branches,
+        commits,
+    })
+}
+
+impl eframe::App for QletManageApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events();
+
+        // Handle instant tray icon clicks and tray menu actions
+        let mut tray_actions = Vec::new();
+        if let Some(tray) = &self.tray {
+            while let Ok(act) = tray.rx.try_recv() {
+                tray_actions.push(act);
+            }
+        }
+        for act in tray_actions {
+            match act {
+                TrayAction::Show => {
+                    IS_HIDDEN.store(false, Ordering::SeqCst);
+                    if let Some(tray) = &self.tray {
+                        tray.toggle_item.set_text("Hide to Tray");
+                    }
+                    win32_set_window_visible(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::Hide => {
+                    IS_HIDDEN.store(true, Ordering::SeqCst);
+                    if let Some(tray) = &self.tray {
+                        tray.toggle_item.set_text("Show QletManage");
+                    }
+                    win32_set_window_visible(false);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                TrayAction::OpenNav(section) => {
+                    IS_HIDDEN.store(false, Ordering::SeqCst);
+                    if let Some(tray) = &self.tray {
+                        tray.toggle_item.set_text("Hide to Tray");
+                    }
+                    self.state.active_nav = section;
+                    win32_set_window_visible(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::SyncRepos => {
+                    IS_HIDDEN.store(false, Ordering::SeqCst);
+                    if let Some(tray) = &self.tray {
+                        tray.toggle_item.set_text("Hide to Tray");
+                    }
+                    self.handle_action(UiAction::RefreshRepositories, ctx);
+                    win32_set_window_visible(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::CheckUpdates => {
+                    IS_HIDDEN.store(false, Ordering::SeqCst);
+                    if let Some(tray) = &self.tray {
+                        tray.toggle_item.set_text("Hide to Tray");
+                    }
+                    self.state.active_nav = NavSection::Settings;
+                    self.handle_action(UiAction::CheckForUpdates, ctx);
+                    win32_set_window_visible(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::Quit => {
+                    QUITTING.store(true, Ordering::SeqCst);
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        // Hide to system tray on close when minimize_to_tray is enabled
+        if !self.quitting
+            && !QUITTING.load(Ordering::SeqCst)
+            && self.state.settings.minimize_to_tray
+            && self.tray.is_some()
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            IS_HIDDEN.store(true, Ordering::SeqCst);
+            if let Some(tray) = &self.tray {
+                tray.toggle_item.set_text("Show QletManage");
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            win32_set_window_visible(false);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        let actions = render_app(ctx, &mut self.state);
+        for act in actions {
+            self.handle_action(act, ctx);
+        }
+        if self.state.repos_loading
+            || self.state.upload_busy
+            || self.state.security_busy
+            || self.state.git_busy
+            || self.state.connection_state == ConnectionState::Authenticating
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+fn load_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let bytes = include_bytes!("../../../assets/icons/qletmanage-64.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
+fn main() -> eframe::Result<()> {
+    tracing_subscriber::fmt().with_env_filter("info").init();
+
+    let logo_rgba = load_logo_rgba();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1140.0, 680.0])
+        .with_min_inner_size([900.0, 600.0])
+        .with_drag_and_drop(true);
+
+    if let Some((rgba, w, h)) = &logo_rgba {
+        viewport = viewport.with_icon(egui::IconData {
+            rgba: rgba.clone(),
+            width: *w,
+            height: *h,
+        });
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "QletManage",
+        options,
+        Box::new(move |cc| match QletManageApp::new() {
+            Ok(mut app) => {
+                if let Some((rgba, w, h)) = logo_rgba {
+                    let color_img =
+                        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                    app.state.logo_texture = Some(cc.egui_ctx.load_texture(
+                        "qletmanage_logo",
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+
+                    // Build system tray icon & dynamic menu with instant Win32 + egui wakeup
+                    let menu = Menu::new();
+                    let toggle_item = MenuItem::new("Hide to Tray", true, None);
+                    let upload_item = MenuItem::new("Upload Center", true, None);
+                    let security_item = MenuItem::new("Security Center", true, None);
+                    let sync_item = MenuItem::new("Sync GitHub Repositories", true, None);
+                    let update_item = MenuItem::new("Check for Updates", true, None);
+                    let settings_item = MenuItem::new("Settings", true, None);
+                    let quit_item = MenuItem::new("Quit QletManage", true, None);
+
+                    let toggle_id = toggle_item.id().clone();
+                    let upload_id = upload_item.id().clone();
+                    let security_id = security_item.id().clone();
+                    let sync_id = sync_item.id().clone();
+                    let update_id = update_item.id().clone();
+                    let settings_id = settings_item.id().clone();
+                    let quit_id = quit_item.id().clone();
+
+                    let _ = menu.append(&toggle_item);
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&upload_item);
+                    let _ = menu.append(&security_item);
+                    let _ = menu.append(&sync_item);
+                    let _ = menu.append(&update_item);
+                    let _ = menu.append(&settings_item);
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&quit_item);
+
+                    let (tray_tx, tray_rx) = mpsc::channel();
+                    let click_tx = tray_tx.clone();
+                    let click_ctx = cc.egui_ctx.clone();
+                    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = ev
+                        {
+                            IS_HIDDEN.store(false, Ordering::SeqCst);
+                            win32_set_window_visible(true);
+                            let _ = click_tx.send(TrayAction::Show);
+                            click_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                            click_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            click_ctx.request_repaint();
+                        }
+                    }));
+
+                    let menu_tx = tray_tx;
+                    let menu_ctx = cc.egui_ctx.clone();
+                    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+                        let action = if ev.id == toggle_id {
+                            if IS_HIDDEN.load(Ordering::SeqCst) {
+                                Some(TrayAction::Show)
+                            } else {
+                                Some(TrayAction::Hide)
+                            }
+                        } else if ev.id == upload_id {
+                            Some(TrayAction::OpenNav(NavSection::UploadCenter))
+                        } else if ev.id == security_id {
+                            Some(TrayAction::OpenNav(NavSection::SecurityCenter))
+                        } else if ev.id == sync_id {
+                            Some(TrayAction::SyncRepos)
+                        } else if ev.id == update_id {
+                            Some(TrayAction::CheckUpdates)
+                        } else if ev.id == settings_id {
+                            Some(TrayAction::OpenNav(NavSection::Settings))
+                        } else if ev.id == quit_id {
+                            Some(TrayAction::Quit)
+                        } else {
+                            None
+                        };
+
+                        if let Some(act) = action {
+                            match act {
+                                TrayAction::Hide => {
+                                    IS_HIDDEN.store(true, Ordering::SeqCst);
+                                    let _ = menu_tx.send(TrayAction::Hide);
+                                    menu_ctx.request_repaint();
+                                }
+                                TrayAction::Quit => {
+                                    QUITTING.store(true, Ordering::SeqCst);
+                                    let _ = menu_tx.send(TrayAction::Quit);
+                                    win32_set_window_visible(true);
+                                    menu_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                    menu_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    menu_ctx.request_repaint();
+                                }
+                                other => {
+                                    IS_HIDDEN.store(false, Ordering::SeqCst);
+                                    win32_set_window_visible(true);
+                                    let _ = menu_tx.send(other);
+                                    menu_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                    menu_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                    menu_ctx.request_repaint();
+                                }
+                            }
+                        }
+                    }));
+
+                    if let Ok(icon) = TrayIconImage::from_rgba(rgba, w, h) {
+                        if let Ok(tray) = TrayIconBuilder::new()
+                            .with_menu(Box::new(menu))
+                            .with_tooltip("QletManage — GitHub & Git Workspace")
+                            .with_icon(icon)
+                            .build()
+                        {
+                            app.tray = Some(TrayState {
+                                _tray: tray,
+                                toggle_item,
+                                rx: tray_rx,
+                            });
+                        }
+                    }
+                }
+                Ok(Box::new(app))
+            }
+            Err(e) => Err(format!("Failed to initialize QletManage: {e}").into()),
+        }),
+    )
+}

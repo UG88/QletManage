@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/qletmanage-core",
+    "crates/qletmanage-platform",
+    "crates/qletmanage-database",
+    "crates/qletmanage-archive",
+    "crates/qletmanage-security",
+    "crates/qletmanage-virustotal",
+    "crates/qletmanage-project-analyzer",
+    "crates/qletmanage-git",
+    "crates/qletmanage-github",
+    "crates/qletmanage-upload",
+    "crates/qletmanage-ui",
+    "crates/qletmanage-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
+git2 = "0.20"
+zip = "2.2"
+walkdir = "2.5"
+notify = "8.0"
+sha2 = "0.10"
+blake3 = "1.5"
+hex = "0.4"
+regex = "1.11"
+chrono = { version = "0.4", features = ["serde"] }
+keyring = "3.6"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rfd = "0.15"
+directories = "6.0"
+egui = "0.31"
+eframe = "0.31"
+tempfile = "3.15"
+wiremock = "0.6"
