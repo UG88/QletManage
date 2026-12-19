@@ -1945,7 +1945,16 @@ fn render_settings(
         card_frame(&mut cols[1], theme, |ui| {
             ui.set_min_height(245.0);
             ui.set_min_width(ui.available_width());
-            card_title(ui, theme, "VirusTotal & Preferences");
+            ui.horizontal(|ui| {
+                card_title(ui, theme, "VirusTotal & Preferences");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if state.settings.virustotal_configured {
+                        status_chip(ui, theme, "CONNECTED", theme.success);
+                    } else {
+                        status_chip(ui, theme, "NOT CONFIGURED", theme.text_muted);
+                    }
+                });
+            });
             ui.add_space(4.0);
             ui.label(
                 RichText::new("Optional VirusTotal v3 key for hash-first reputation checks.")
@@ -1960,14 +1969,12 @@ fn render_settings(
                     140.0
                 };
                 let w = (ui.available_width() - reserve).max(120.0);
-                styled_text_input(
-                    ui,
-                    theme,
-                    &mut state.vt_key_input,
-                    "VirusTotal v3 API Key",
-                    true,
-                    w,
-                );
+                let hint = if state.settings.virustotal_configured {
+                    "API key saved in OS keyring (paste to replace)"
+                } else {
+                    "VirusTotal v3 API Key"
+                };
+                styled_text_input(ui, theme, &mut state.vt_key_input, hint, true, w);
                 if primary_button(ui, theme, "Save VT Key").clicked()
                     && !state.vt_key_input.trim().is_empty()
                 {
@@ -2594,33 +2601,73 @@ fn render_modals(
 }
 
 fn render_toasts(ctx: &egui::Context, theme: &QletTheme, state: &mut UiState) {
+    let lifetime = 4.0_f32;
+    state
+        .toasts
+        .retain(|t| t.created_at.elapsed().as_secs_f32() < lifetime);
     if state.toasts.is_empty() {
         return;
     }
+    if !state.settings.reduced_motion {
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
+
     egui::Area::new(egui::Id::new("qlet_toasts"))
+        .order(egui::Order::Tooltip)
         .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
         .show(ctx, |ui| {
             let mut dismiss_id = None;
             for t in state.toasts.iter().rev().take(3) {
+                let age = t.created_at.elapsed().as_secs_f32();
+                let alpha = if state.settings.reduced_motion {
+                    1.0
+                } else if age < 0.18 {
+                    age / 0.18
+                } else if age > lifetime - 0.35 {
+                    ((lifetime - age) / 0.35).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 let border = if t.is_error {
                     theme.danger
                 } else {
                     theme.success
                 };
+                let bg = theme.surface_2.gamma_multiply(alpha.max(0.2));
+                let border_col = border.gamma_multiply(alpha.max(0.2));
+
                 Frame::new()
-                    .fill(theme.surface_2)
-                    .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::same(10))
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0_f32, border_col))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_max_width(300.0);
+                        ui.set_width(300.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&t.title).strong().color(border));
-                            if ui.small_button("x").clicked() {
-                                dismiss_id = Some(t.id);
-                            }
+                            ui.label(
+                                RichText::new(&t.title)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(border_col),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if link_action_button(ui, theme, "×", false).clicked() {
+                                        dismiss_id = Some(t.id);
+                                    }
+                                },
+                            );
                         });
-                        ui.label(RichText::new(&t.message).size(12.0));
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(&t.message)
+                                .size(12.0)
+                                .color(theme.text_secondary),
+                        );
+                        ui.add_space(6.0);
+                        let frac = (1.0 - age / lifetime).clamp(0.0, 1.0);
+                        thin_health_bar(ui, theme, frac, border_col);
                     });
                 ui.add_space(6.0);
             }

@@ -184,13 +184,30 @@ impl QletManageApp {
     }
 
     fn push_toast(&mut self, title: impl Into<String>, message: impl Into<String>, is_error: bool) {
+        let title = title.into();
+        let message = message.into();
+        let now = std::time::Instant::now();
+        if let Some(existing) = self
+            .state
+            .toasts
+            .iter_mut()
+            .find(|t| t.title == title && t.message == message)
+        {
+            existing.created_at = now;
+            existing.is_error = is_error;
+            return;
+        }
         self.toast_seq += 1;
         self.state.toasts.push(ToastMessage {
             id: self.toast_seq,
-            title: title.into(),
-            message: message.into(),
+            title,
+            message,
             is_error,
+            created_at: now,
         });
+        if self.state.toasts.len() > 3 {
+            self.state.toasts.remove(0);
+        }
     }
 
     fn log_activity(&self, kind: &str, summary: &str, detail: &str, status: &str) {
@@ -988,8 +1005,8 @@ impl QletManageApp {
             }
             UiAction::OpenUrl(url) => {
                 let res = if cfg!(target_os = "windows") {
-                    std::process::Command::new("cmd")
-                        .args(["/C", "start", "", &url])
+                    std::process::Command::new("rundll32")
+                        .args(["url.dll,FileProtocolHandler", &url])
                         .spawn()
                 } else if cfg!(target_os = "macos") {
                     std::process::Command::new("open").arg(&url).spawn()

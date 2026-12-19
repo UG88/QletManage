@@ -12,6 +12,7 @@ pub struct ToastMessage {
     pub title: String,
     pub message: String,
     pub is_error: bool,
+    pub created_at: std::time::Instant,
 }
 
 #[derive(Debug, Clone)]
