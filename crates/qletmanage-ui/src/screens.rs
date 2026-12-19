@@ -1170,12 +1170,39 @@ fn render_repositories(
 
     if state.repositories.is_empty() {
         card_frame(ui, theme, |ui| {
-            card_title(ui, theme, "No Repositories Loaded");
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Connect a GitHub account in Settings or create a new repository.")
+            if let Some(acc) = state.active_account().cloned() {
+                card_title(ui, theme, "No Accessible Repositories Found");
+                ui.add_space(4.0);
+                let scopes_label = if acc.scopes.is_empty() {
+                    "Fine-grained PAT or no classic OAuth scopes".to_string()
+                } else {
+                    acc.scopes.join(", ")
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Signed in as @{}, but GitHub returned 0 repositories (scopes: {scopes_label}).",
+                        acc.username
+                    ))
                     .color(theme.text_secondary),
-            );
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("If your account has repositories, your token may lack repository permissions (grant `repo` scope for classic PATs, or Repository access -> All/Selected repositories with Metadata & Contents for fine-grained PATs).")
+                        .size(12.0)
+                        .color(theme.text_muted),
+                );
+                ui.add_space(8.0);
+                if secondary_button(ui, theme, "Open Settings").clicked() {
+                    actions.push(UiAction::Navigate(NavSection::Settings));
+                }
+            } else {
+                card_title(ui, theme, "No Repositories Loaded");
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Connect a GitHub account in Settings or create a new repository.")
+                        .color(theme.text_secondary),
+                );
+            }
         });
         return;
     }
@@ -1487,7 +1514,7 @@ fn render_branches_history(
                 );
                 ui.add_space(6.0);
             }
-            ScrollArea::vertical()
+            ScrollArea::both()
                 .id_salt("git_commits_scroll")
                 .max_height(320.0)
                 .show(ui, |ui| {
@@ -1495,13 +1522,13 @@ fn render_branches_history(
                         ui.push_id(&c.sha, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&c.short_sha).monospace().color(theme.accent));
-                                ui.label(&c.message);
                                 if secondary_button(ui, theme, "Copy SHA").clicked() {
                                     ui.ctx().copy_text(c.sha.clone());
                                 }
                                 if secondary_button(ui, theme, "Verify Remote").clicked() {
                                     actions.push(UiAction::VerifyRemoteCommit { sha: c.sha.clone() });
                                 }
+                                ui.label(&c.message);
                             });
                         });
                     }

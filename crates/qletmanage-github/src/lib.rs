@@ -185,11 +185,15 @@ impl GitHubClient {
         let body = resp.text().await.unwrap_or_default();
         match status {
             StatusCode::UNAUTHORIZED => Err(QletError::Auth(
-                "GitHub authentication failed (401 Unauthorized)".to_string(),
+                "GitHub authentication failed (401 Unauthorized). Token may be expired or revoked — reconnect in Settings."
+                    .to_string(),
             )),
             StatusCode::FORBIDDEN if body.to_lowercase().contains("rate limit") => Err(
                 QletError::RateLimited("GitHub API rate limit exceeded".to_string()),
             ),
+            StatusCode::FORBIDDEN => Err(QletError::Auth(format!(
+                "Insufficient GitHub token permissions (403 Forbidden). Ensure your token has repository access (classic `repo` scope or Fine-grained Repository permissions): {body}"
+            ))),
             StatusCode::TOO_MANY_REQUESTS => Err(QletError::RateLimited(
                 "GitHub API rate limit exceeded (429)".to_string(),
             )),

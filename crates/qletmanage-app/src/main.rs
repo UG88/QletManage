@@ -202,6 +202,9 @@ impl QletManageApp {
         if let Some(repo) = app.state.active_git_repo_path.clone() {
             app.refresh_git_repo(&repo);
         }
+        if app.state.active_account().is_some() {
+            app.dispatch_refresh_repos();
+        }
 
         if app.state.active_account().is_some() {
             app.dispatch_refresh_repos();
@@ -267,10 +270,43 @@ impl QletManageApp {
     }
 
     fn dispatch_refresh_repos(&mut self) {
-        let Some(token) = self.active_github_token() else {
+        let Some(acc) = self.state.active_account().cloned() else {
             self.state.repos_loading = false;
+            self.state.repos_error = None;
             return;
         };
+
+        let token = if let Some(tok) = &self.cached_github_token {
+            tok.clone()
+        } else {
+            match CredentialStore::get_github_token(&acc.id) {
+                Ok(Some(tok)) => {
+                    self.cached_github_token = Some(tok.clone());
+                    tok
+                }
+                Ok(None) => {
+                    let msg = format!(
+                        "No GitHub token found in OS keychain for @{}. Please reconnect your token in Settings.",
+                        acc.username
+                    );
+                    self.state.repos_loading = false;
+                    self.state.repos_error = Some(msg.clone());
+                    self.push_toast("GitHub Token Missing", msg, true);
+                    return;
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "Failed to read GitHub token for @{} from OS keychain: {e}. Please reconnect your token in Settings.",
+                        acc.username
+                    );
+                    self.state.repos_loading = false;
+                    self.state.repos_error = Some(msg.clone());
+                    self.push_toast("Keychain Error", msg, true);
+                    return;
+                }
+            }
+        };
+
         self.state.repos_loading = true;
         self.state.repos_error = None;
         let tx = self.tx.clone();
