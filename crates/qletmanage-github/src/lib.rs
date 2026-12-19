@@ -33,19 +33,31 @@ struct GhRepo {
     name: String,
     full_name: String,
     owner: GhOwner,
+    #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
     private: bool,
+    #[serde(default)]
     visibility: Option<String>,
+    #[serde(default)]
     default_branch: Option<String>,
     html_url: String,
     clone_url: String,
+    #[serde(default)]
     ssh_url: String,
+    #[serde(default)]
     language: Option<String>,
+    #[serde(default)]
     stargazers_count: u64,
+    #[serde(default)]
     forks_count: u64,
+    #[serde(default)]
     open_issues_count: u64,
+    #[serde(default)]
     size: u64,
-    updated_at: DateTime<Utc>,
+    #[serde(default)]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
     archived: bool,
 }
 
@@ -228,7 +240,7 @@ impl GitHubClient {
 
     pub async fn list_repositories(&self, per_page: usize) -> Result<Vec<RepositorySummary>> {
         let url = format!(
-            "{}/user/repos?sort=updated&per_page={}",
+            "{}/user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page={}",
             self.base_url,
             per_page.clamp(1, 100)
         );
@@ -459,7 +471,7 @@ impl From<GhRepo> for RepositorySummary {
             forks_count: r.forks_count,
             open_issues_count: r.open_issues_count,
             size_kb: r.size,
-            updated_at: r.updated_at,
+            updated_at: r.updated_at.unwrap_or_else(Utc::now),
             archived: r.archived,
         }
     }

@@ -33,7 +33,10 @@ enum AppEvent {
         message: String,
         is_error: bool,
     },
-    AccountConnected(GitHubAccount),
+    AccountConnected {
+        account: GitHubAccount,
+        token: String,
+    },
     AccountConnectFailed(String),
     RepositoriesLoaded(Vec<RepositorySummary>),
     RepositoriesFailed(String),
@@ -114,6 +117,22 @@ struct QletManageApp {
     toast_seq: u64,
     tray: Option<TrayState>,
     quitting: bool,
+    cached_github_token: Option<String>,
+    last_git_poll: std::time::Instant,
+    last_repo_poll: std::time::Instant,
+}
+
+fn discover_local_git_repo() -> Option<PathBuf> {
+    let mut cur = std::env::current_dir().ok()?;
+    loop {
+        if cur.join(".git").exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
 }
 
 impl QletManageApp {
@@ -151,11 +170,15 @@ impl QletManageApp {
         if state.active_account().is_some() {
             state.connection_state = ConnectionState::Online;
         }
+        if state.active_git_repo_path.is_none() {
+            state.active_git_repo_path = discover_local_git_repo();
+        }
 
         let runtime = tokio::runtime::Runtime::new()?;
         let (tx, rx) = mpsc::channel();
+        let now = std::time::Instant::now();
 
-        let app = Self {
+        let mut app = Self {
             state,
             db,
             paths,
@@ -166,7 +189,19 @@ impl QletManageApp {
             toast_seq: 0,
             tray: None,
             quitting: false,
+            cached_github_token: None,
+            last_git_poll: now,
+            last_repo_poll: now,
         };
+
+        app.cached_github_token = app
+            .state
+            .active_account()
+            .and_then(|acc| CredentialStore::get_github_token(&acc.id).ok().flatten());
+
+        if let Some(repo) = app.state.active_git_repo_path.clone() {
+            app.refresh_git_repo(&repo);
+        }
 
         if app.state.active_account().is_some() {
             app.dispatch_refresh_repos();
@@ -224,18 +259,24 @@ impl QletManageApp {
     }
 
     fn active_github_token(&self) -> Option<String> {
+        if let Some(tok) = &self.cached_github_token {
+            return Some(tok.clone());
+        }
         let acc = self.state.active_account()?;
         CredentialStore::get_github_token(&acc.id).ok().flatten()
     }
 
-    fn dispatch_refresh_repos(&self) {
+    fn dispatch_refresh_repos(&mut self) {
         let Some(token) = self.active_github_token() else {
+            self.state.repos_loading = false;
             return;
         };
+        self.state.repos_loading = true;
+        self.state.repos_error = None;
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
             match GitHubClient::new(token) {
-                Ok(client) => match client.list_repositories(50).await {
+                Ok(client) => match client.list_repositories(100).await {
                     Ok(repos) => {
                         let _ = tx.send(AppEvent::RepositoriesLoaded(repos));
                     }
@@ -252,7 +293,22 @@ impl QletManageApp {
 
     fn handle_action(&mut self, action: UiAction, ctx: &egui::Context) {
         match action {
-            UiAction::Navigate(_) => {}
+            UiAction::Navigate(section) => match section {
+                NavSection::GitChanges | NavSection::BranchesHistory => {
+                    if let Some(repo) = self.state.active_git_repo_path.clone() {
+                        self.refresh_git_repo(&repo);
+                    }
+                }
+                NavSection::Repositories => {
+                    if self.state.repositories.is_empty()
+                        && self.state.active_account().is_some()
+                        && !self.state.repos_loading
+                    {
+                        self.dispatch_refresh_repos();
+                    }
+                }
+                _ => {}
+            },
             UiAction::ConnectGitHubToken { token } => {
                 info!("Connecting GitHub account ({})", redact_secret(&token));
                 self.state.connection_state = ConnectionState::Authenticating;
@@ -271,7 +327,10 @@ impl QletManageApp {
                                     return;
                                 }
                                 let _ = db.upsert_account(&acc);
-                                let _ = tx.send(AppEvent::AccountConnected(acc));
+                                let _ = tx.send(AppEvent::AccountConnected {
+                                    account: acc,
+                                    token,
+                                });
                             }
                             Err(e) => {
                                 let _ = tx.send(AppEvent::AccountConnectFailed(e.to_string()));
@@ -288,6 +347,9 @@ impl QletManageApp {
                     self.push_toast("Account Switch Failed", e.to_string(), true);
                 } else if let Ok(accs) = self.db.list_accounts() {
                     self.state.accounts = accs;
+                    self.cached_github_token = CredentialStore::get_github_token(&account_id)
+                        .ok()
+                        .flatten();
                     self.state.connection_state = ConnectionState::Online;
                     self.dispatch_refresh_repos();
                 }
@@ -296,6 +358,10 @@ impl QletManageApp {
                 let _ = CredentialStore::delete_github_token(&account_id);
                 let _ = self.db.delete_account(&account_id);
                 self.state.accounts = self.db.list_accounts().unwrap_or_default();
+                self.cached_github_token = self
+                    .state
+                    .active_account()
+                    .and_then(|acc| CredentialStore::get_github_token(&acc.id).ok().flatten());
                 if self.state.active_account().is_none() {
                     self.state.connection_state = ConnectionState::Offline;
                     self.state.repositories.clear();
@@ -1241,18 +1307,19 @@ impl QletManageApp {
                     }
                     self.push_toast(title, message, is_error);
                 }
-                AppEvent::AccountConnected(acc) => {
+                AppEvent::AccountConnected { account, token } => {
+                    self.cached_github_token = Some(token);
                     self.state.accounts = self.db.list_accounts().unwrap_or_default();
                     self.state.connection_state = ConnectionState::Online;
                     self.push_toast(
                         "GitHub Connected",
-                        format!("Signed in as @{}", acc.username),
+                        format!("Signed in as @{}", account.username),
                         false,
                     );
                     self.log_activity(
                         "github",
                         "Connected GitHub account",
-                        &acc.username,
+                        &account.username,
                         "success",
                     );
                     self.dispatch_refresh_repos();
@@ -1267,11 +1334,13 @@ impl QletManageApp {
                 }
                 AppEvent::RepositoriesLoaded(repos) => {
                     self.state.repos_loading = false;
+                    self.state.repos_error = None;
                     self.state.repositories = repos;
                 }
                 AppEvent::RepositoriesFailed(err) => {
                     self.state.repos_loading = false;
-                    self.state.repos_error = Some(err);
+                    self.state.repos_error = Some(err.clone());
+                    self.push_toast("Repositories Sync Failed", err, true);
                 }
                 AppEvent::RepositoryCreated(repo) => {
                     self.push_toast("Repository Created", repo.full_name.clone(), false);
@@ -1491,6 +1560,34 @@ impl eframe::App for QletManageApp {
         for act in actions {
             self.handle_action(act, ctx);
         }
+
+        // Real-time background refresh for local Git repo (every 2.5s when viewing Git screens)
+        if matches!(
+            self.state.active_nav,
+            NavSection::GitChanges | NavSection::BranchesHistory
+        ) && self.last_git_poll.elapsed() >= std::time::Duration::from_millis(2500)
+        {
+            self.last_git_poll = std::time::Instant::now();
+            if let Some(repo) = self.state.active_git_repo_path.clone() {
+                let staged = self.state.git_diff_staged;
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    if let Ok(ev) = load_git_bundle(&repo, staged) {
+                        let _ = tx.send(ev);
+                    }
+                });
+            }
+        }
+
+        // Real-time background sync for GitHub repositories (every 30s when online)
+        if self.state.connection_state == ConnectionState::Online
+            && !self.state.repos_loading
+            && self.last_repo_poll.elapsed() >= std::time::Duration::from_secs(30)
+        {
+            self.last_repo_poll = std::time::Instant::now();
+            self.dispatch_refresh_repos();
+        }
+
         if self.state.repos_loading
             || self.state.upload_busy
             || self.state.security_busy
@@ -1498,6 +1595,11 @@ impl eframe::App for QletManageApp {
             || self.state.connection_state == ConnectionState::Authenticating
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if matches!(
+            self.state.active_nav,
+            NavSection::GitChanges | NavSection::BranchesHistory
+        ) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(1200));
         }
     }
 }
