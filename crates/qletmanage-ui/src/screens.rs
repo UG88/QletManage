@@ -1322,34 +1322,39 @@ fn render_git_changes(
             if state.git_statuses.is_empty() {
                 ui.label(RichText::new("Working tree clean.").color(theme.success));
             } else {
-                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    for st in &state.git_statuses {
-                        ui.horizontal(|ui| {
-                            status_chip(
-                                ui,
-                                theme,
-                                if st.staged { "STAGED" } else { "UNSTAGED" },
-                                if st.staged {
-                                    theme.success
-                                } else {
-                                    theme.warning
-                                },
-                            );
-                            ui.label(RichText::new(&st.path).monospace().size(12.0));
-                            if st.staged {
-                                if secondary_button(ui, theme, "Unstage").clicked() {
-                                    actions.push(UiAction::UnstageGitFile {
-                                        path: st.path.clone(),
-                                    });
-                                }
-                            } else if secondary_button(ui, theme, "Stage").clicked() {
-                                actions.push(UiAction::StageGitFile {
-                                    path: st.path.clone(),
+                ScrollArea::vertical()
+                    .id_salt("git_status_scroll")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for st in &state.git_statuses {
+                            ui.push_id((&st.path, st.staged), |ui| {
+                                ui.horizontal(|ui| {
+                                    status_chip(
+                                        ui,
+                                        theme,
+                                        if st.staged { "STAGED" } else { "UNSTAGED" },
+                                        if st.staged {
+                                            theme.success
+                                        } else {
+                                            theme.warning
+                                        },
+                                    );
+                                    ui.label(RichText::new(&st.path).monospace().size(12.0));
+                                    if st.staged {
+                                        if secondary_button(ui, theme, "Unstage").clicked() {
+                                            actions.push(UiAction::UnstageGitFile {
+                                                path: st.path.clone(),
+                                            });
+                                        }
+                                    } else if secondary_button(ui, theme, "Stage").clicked() {
+                                        actions.push(UiAction::StageGitFile {
+                                            path: st.path.clone(),
+                                        });
+                                    }
                                 });
-                            }
-                        });
-                    }
-                });
+                            });
+                        }
+                    });
             }
 
             ui.add_space(10.0);
@@ -1386,24 +1391,32 @@ fn render_git_changes(
                 }
             });
             ui.add_space(6.0);
-            ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-                if state.git_diff_text.is_empty() {
-                    ui.label(RichText::new("No diff output.").color(theme.text_muted));
-                } else {
-                    for line in state.git_diff_text.lines() {
-                        let color = if line.starts_with('+') && !line.starts_with("+++") {
-                            theme.success
-                        } else if line.starts_with('-') && !line.starts_with("---") {
-                            theme.danger
-                        } else if line.starts_with("@@") {
-                            theme.info
-                        } else {
-                            theme.text_secondary
-                        };
-                        ui.label(RichText::new(line).monospace().size(11.5).color(color));
+            ScrollArea::both()
+                .id_salt("git_diff_scroll")
+                .max_height(340.0)
+                .show(ui, |ui| {
+                    if state.git_diff_text.is_empty() {
+                        ui.label(RichText::new("No diff output.").color(theme.text_muted));
+                    } else {
+                        for line in state.git_diff_text.lines() {
+                            let color = if line.starts_with('+') && !line.starts_with("+++") {
+                                theme.success
+                            } else if line.starts_with('-') && !line.starts_with("---") {
+                                theme.danger
+                            } else if line.starts_with("@@") {
+                                theme.info
+                            } else {
+                                theme.text_secondary
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(line).monospace().size(11.5).color(color),
+                                )
+                                .extend(),
+                            );
+                        }
                     }
-                }
-            });
+                });
         });
     });
 }
@@ -1474,20 +1487,25 @@ fn render_branches_history(
                 );
                 ui.add_space(6.0);
             }
-            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for c in &state.git_commits {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&c.short_sha).monospace().color(theme.accent));
-                        ui.label(&c.message);
-                        if secondary_button(ui, theme, "Copy SHA").clicked() {
-                            ui.ctx().copy_text(c.sha.clone());
-                        }
-                        if secondary_button(ui, theme, "Verify Remote").clicked() {
-                            actions.push(UiAction::VerifyRemoteCommit { sha: c.sha.clone() });
-                        }
-                    });
-                }
-            });
+            ScrollArea::vertical()
+                .id_salt("git_commits_scroll")
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for c in &state.git_commits {
+                        ui.push_id(&c.sha, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&c.short_sha).monospace().color(theme.accent));
+                                ui.label(&c.message);
+                                if secondary_button(ui, theme, "Copy SHA").clicked() {
+                                    ui.ctx().copy_text(c.sha.clone());
+                                }
+                                if secondary_button(ui, theme, "Verify Remote").clicked() {
+                                    actions.push(UiAction::VerifyRemoteCommit { sha: c.sha.clone() });
+                                }
+                            });
+                        });
+                    }
+                });
         });
     });
 }
@@ -1535,9 +1553,13 @@ fn render_security_center(
                 .color(theme.text_muted),
             );
         } else {
-            ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                for f in &state.security_findings {
-                    ui.horizontal(|ui| {
+            ScrollArea::vertical()
+                .id_salt("security_findings_scroll")
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for (idx, f) in state.security_findings.iter().enumerate() {
+                        ui.push_id(idx, |ui| {
+                            ui.horizontal(|ui| {
                         let col = match f.severity {
                             Severity::Critical | Severity::High => theme.danger,
                             Severity::Medium => theme.warning,
@@ -1597,8 +1619,9 @@ fn render_security_center(
                             .color(theme.text_secondary),
                     );
                     ui.add_space(4.0);
-                }
-            });
+                        });
+                    }
+                });
         }
     });
 
