@@ -73,6 +73,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction> {
         .frame(
             Frame::new()
                 .fill(theme.app_bg)
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                 .inner_margin(Margin::symmetric(16, 10)),
         )
         .show(ctx, |ui| {
@@ -331,6 +332,7 @@ fn render_header(ui: &mut Ui, theme: &QletTheme, state: &mut UiState, actions: &
         );
 
         ui.add_space(16.0);
+        let search_w = (ui.available_width() - 340.0).clamp(160.0, 320.0);
         Frame::new()
             .fill(theme.surface_1)
             .stroke(Stroke::new(1.0_f32, theme.border_subtle))
@@ -341,7 +343,7 @@ fn render_header(ui: &mut Ui, theme: &QletTheme, state: &mut UiState, actions: &
                     egui::TextEdit::singleline(&mut state.global_search)
                         .frame(false)
                         .hint_text("Search repositories, files, or findings...")
-                        .desired_width(240.0),
+                        .desired_width(search_w),
                 );
             });
 
@@ -1141,7 +1143,7 @@ fn render_repositories(
     state: &mut UiState,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if primary_button(ui, theme, "Create Repository").clicked() {
             state.show_create_repo_modal = true;
         }
@@ -1149,27 +1151,51 @@ fn render_repositories(
             actions.push(UiAction::RefreshRepositories);
         }
         ui.checkbox(&mut state.repo_sort_by_stars, "Sort by stars");
+        if !state.repositories.is_empty() {
+            status_chip(
+                ui,
+                theme,
+                &format!("{} repos", state.repositories.len()),
+                theme.info,
+            );
+        }
     });
 
     ui.add_space(10.0);
 
     if state.repos_loading {
-        ui.horizontal(|ui| {
-            draw_spinner_arc(ui, theme, 18.0, state.settings.reduced_motion);
-            status_chip(ui, theme, "Loading repositories from GitHub...", theme.info);
+        card_frame(ui, theme, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                draw_spinner_arc(ui, theme, 18.0, state.settings.reduced_motion);
+                status_chip(ui, theme, "Loading repositories from GitHub...", theme.info);
+            });
         });
         return;
     }
 
     if let Some(err) = &state.repos_error {
         card_frame(ui, theme, |ui| {
+            ui.set_min_width(ui.available_width());
+            card_title(ui, theme, "Repository Sync Error");
+            ui.add_space(4.0);
             ui.label(RichText::new(err).color(theme.danger));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, theme, "Retry").clicked() {
+                    actions.push(UiAction::RefreshRepositories);
+                }
+                if secondary_button(ui, theme, "Open Settings").clicked() {
+                    actions.push(UiAction::Navigate(NavSection::Settings));
+                }
+            });
         });
         return;
     }
 
     if state.repositories.is_empty() {
         card_frame(ui, theme, |ui| {
+            ui.set_min_width(ui.available_width());
             if let Some(acc) = state.active_account().cloned() {
                 card_title(ui, theme, "No Accessible Repositories Found");
                 ui.add_space(4.0);
@@ -1229,58 +1255,62 @@ fn render_repositories(
 
     card_frame(ui, theme, |ui| {
         ui.set_min_width(ui.available_width());
-        egui::Grid::new("repos_grid")
-            .striped(true)
-            .spacing([18.0, 10.0])
+        ScrollArea::horizontal()
+            .id_salt("repos_table_hscroll")
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Repository")
-                        .strong()
-                        .color(theme.text_primary),
-                );
-                ui.label(
-                    RichText::new("Visibility")
-                        .strong()
-                        .color(theme.text_primary),
-                );
-                ui.label(RichText::new("Language").strong().color(theme.text_primary));
-                ui.label(RichText::new("Stars").strong().color(theme.text_primary));
-                ui.label(RichText::new("Size").strong().color(theme.text_primary));
-                ui.label(RichText::new("Actions").strong().color(theme.text_primary));
-                ui.end_row();
+                egui::Grid::new("repos_grid")
+                    .striped(true)
+                    .spacing([18.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Repository")
+                                .strong()
+                                .color(theme.text_primary),
+                        );
+                        ui.label(
+                            RichText::new("Visibility")
+                                .strong()
+                                .color(theme.text_primary),
+                        );
+                        ui.label(RichText::new("Language").strong().color(theme.text_primary));
+                        ui.label(RichText::new("Stars").strong().color(theme.text_primary));
+                        ui.label(RichText::new("Size").strong().color(theme.text_primary));
+                        ui.label(RichText::new("Actions").strong().color(theme.text_primary));
+                        ui.end_row();
 
-                for repo in list {
-                    ui.label(
-                        RichText::new(&repo.full_name)
-                            .strong()
-                            .color(theme.text_primary),
-                    );
-                    let (vis_lbl, vis_col) = match repo.visibility {
-                        RepoVisibility::Public => ("Public", theme.info),
-                        RepoVisibility::Private => ("Private", theme.warning),
-                        RepoVisibility::Internal => ("Internal", theme.accent),
-                    };
-                    status_chip(ui, theme, vis_lbl, vis_col);
-                    ui.label(repo.language.as_deref().unwrap_or("-"));
-                    ui.label(RichText::new(repo.stargazers_count.to_string()).monospace());
-                    ui.label(RichText::new(format!("{} KB", repo.size_kb)).monospace());
-                    ui.horizontal(|ui| {
-                        if secondary_button(ui, theme, "Open").clicked() {
-                            actions.push(UiAction::OpenUrl(repo.html_url.clone()));
-                        }
-                        if secondary_button(ui, theme, "Copy URL").clicked() {
-                            ui.ctx().copy_text(repo.clone_url.clone());
-                        }
-                        if secondary_button(ui, theme, "Clone").clicked() {
-                            actions.push(UiAction::CloneRepository { repo: repo.clone() });
-                        }
-                        if danger_button(ui, theme, "Delete").clicked() {
-                            state.pending_delete_repo = Some(repo.clone());
-                            state.delete_confirm_text.clear();
+                        for repo in list {
+                            ui.label(
+                                RichText::new(&repo.full_name)
+                                    .strong()
+                                    .color(theme.text_primary),
+                            );
+                            let (vis_lbl, vis_col) = match repo.visibility {
+                                RepoVisibility::Public => ("Public", theme.info),
+                                RepoVisibility::Private => ("Private", theme.warning),
+                                RepoVisibility::Internal => ("Internal", theme.accent),
+                            };
+                            status_chip(ui, theme, vis_lbl, vis_col);
+                            ui.label(repo.language.as_deref().unwrap_or("-"));
+                            ui.label(RichText::new(repo.stargazers_count.to_string()).monospace());
+                            ui.label(RichText::new(format!("{} KB", repo.size_kb)).monospace());
+                            ui.horizontal(|ui| {
+                                if secondary_button(ui, theme, "Open").clicked() {
+                                    actions.push(UiAction::OpenUrl(repo.html_url.clone()));
+                                }
+                                if secondary_button(ui, theme, "Copy URL").clicked() {
+                                    ui.ctx().copy_text(repo.clone_url.clone());
+                                }
+                                if secondary_button(ui, theme, "Clone").clicked() {
+                                    actions.push(UiAction::CloneRepository { repo: repo.clone() });
+                                }
+                                if danger_button(ui, theme, "Delete").clicked() {
+                                    state.pending_delete_repo = Some(repo.clone());
+                                    state.delete_confirm_text.clear();
+                                }
+                            });
+                            ui.end_row();
                         }
                     });
-                    ui.end_row();
-                }
             });
     });
 }
@@ -1291,7 +1321,7 @@ fn render_git_changes(
     state: &mut UiState,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if primary_button(ui, theme, "Open Local Git Repo").clicked() {
             actions.push(UiAction::PickGitRepoFolder);
         }
@@ -1323,6 +1353,7 @@ fn render_git_changes(
 
     let Some(repo_path) = &state.active_git_repo_path else {
         card_frame(ui, theme, |ui| {
+            ui.set_min_width(ui.available_width());
             card_title(ui, theme, "No Local Git Repository Selected");
             ui.add_space(4.0);
             ui.label(
@@ -1344,14 +1375,16 @@ fn render_git_changes(
 
     ui.columns(2, |cols| {
         card_frame(&mut cols[0], theme, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(410.0);
             card_title(ui, theme, "Working Tree & Staged Changes");
             ui.add_space(6.0);
             if state.git_statuses.is_empty() {
                 ui.label(RichText::new("Working tree clean.").color(theme.success));
             } else {
-                ScrollArea::vertical()
+                ScrollArea::both()
                     .id_salt("git_status_scroll")
-                    .max_height(260.0)
+                    .max_height(240.0)
                     .show(ui, |ui| {
                         for st in &state.git_statuses {
                             ui.push_id((&st.path, st.staged), |ui| {
@@ -1366,7 +1399,6 @@ fn render_git_changes(
                                             theme.warning
                                         },
                                     );
-                                    ui.label(RichText::new(&st.path).monospace().size(12.0));
                                     if st.staged {
                                         if secondary_button(ui, theme, "Unstage").clicked() {
                                             actions.push(UiAction::UnstageGitFile {
@@ -1378,6 +1410,7 @@ fn render_git_changes(
                                             path: st.path.clone(),
                                         });
                                     }
+                                    ui.label(RichText::new(&st.path).monospace().size(12.0));
                                 });
                             });
                         }
@@ -1405,6 +1438,8 @@ fn render_git_changes(
         });
 
         card_frame(&mut cols[1], theme, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(410.0);
             ui.horizontal(|ui| {
                 card_title(ui, theme, "Diff Preview");
                 ui.add_space(12.0);
@@ -1456,23 +1491,32 @@ fn render_branches_history(
 ) {
     if state.active_git_repo_path.is_none() {
         card_frame(ui, theme, |ui| {
+            ui.set_min_width(ui.available_width());
             card_title(ui, theme, "No Active Repository");
             ui.add_space(4.0);
             ui.label(
                 RichText::new("Open a local Git repository in Git Changes first.")
                     .color(theme.text_secondary),
             );
+            ui.add_space(8.0);
+            if primary_button(ui, theme, "Open Local Git Repo").clicked() {
+                actions.push(UiAction::PickGitRepoFolder);
+            }
         });
         return;
     }
 
     ui.columns(2, |cols| {
         card_frame(&mut cols[0], theme, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(380.0);
             card_title(ui, theme, "Branches");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
+                let input_w = (ui.available_width() - 165.0).clamp(110.0, 260.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.new_branch_name)
+                        .desired_width(input_w)
                         .hint_text("new-branch-name"),
                 );
                 if primary_button(ui, theme, "Create & Checkout").clicked()
@@ -1484,25 +1528,34 @@ fn render_branches_history(
                 }
             });
             ui.add_space(8.0);
-            for b in &state.git_branches {
-                ui.horizontal(|ui| {
-                    if b.is_head {
-                        status_chip(ui, theme, "HEAD", theme.accent);
-                    }
-                    ui.label(RichText::new(&b.name).monospace());
-                    if !b.is_head
-                        && !b.is_remote
-                        && secondary_button(ui, theme, "Checkout").clicked()
-                    {
-                        actions.push(UiAction::CheckoutGitBranch {
-                            name: b.name.clone(),
+            ScrollArea::vertical()
+                .id_salt("git_branches_scroll")
+                .max_height(280.0)
+                .show(ui, |ui| {
+                    for b in &state.git_branches {
+                        ui.push_id(&b.name, |ui| {
+                            ui.horizontal(|ui| {
+                                if b.is_head {
+                                    status_chip(ui, theme, "HEAD", theme.accent);
+                                }
+                                ui.label(RichText::new(&b.name).monospace());
+                                if !b.is_head
+                                    && !b.is_remote
+                                    && secondary_button(ui, theme, "Checkout").clicked()
+                                {
+                                    actions.push(UiAction::CheckoutGitBranch {
+                                        name: b.name.clone(),
+                                    });
+                                }
+                            });
                         });
                     }
                 });
-            }
         });
 
         card_frame(&mut cols[1], theme, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(380.0);
             card_title(ui, theme, "Commit History");
             ui.add_space(6.0);
             if let Some(verified) = &state.verified_remote_commit {
@@ -1543,7 +1596,7 @@ fn render_security_center(
     state: &mut UiState,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if let Some(staging) = &state.staging_root {
             if primary_button(ui, theme, "Scan Staged Upload").clicked() {
                 actions.push(UiAction::RunLocalSecurityScan {
@@ -1570,6 +1623,7 @@ fn render_security_center(
     ui.add_space(10.0);
 
     card_frame(ui, theme, |ui| {
+        ui.set_min_width(ui.available_width());
         card_title(ui, theme, "Local Secret & Preflight Findings");
         ui.add_space(6.0);
         if state.security_findings.is_empty() {
@@ -1690,7 +1744,7 @@ fn render_project_analyzer(
     state: &mut UiState,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if primary_button(ui, theme, "Analyze Folder").clicked() {
             actions.push(UiAction::PickAnalyzerFolder);
         }
@@ -1707,6 +1761,7 @@ fn render_project_analyzer(
 
     if state.analyzer.target_dir.is_empty() {
         card_frame(ui, theme, |ui| {
+            ui.set_min_width(ui.available_width());
             card_title(ui, theme, "Project Analyzer");
             ui.add_space(4.0);
             ui.label(
@@ -1718,6 +1773,7 @@ fn render_project_analyzer(
     }
 
     card_frame(ui, theme, |ui| {
+        ui.set_min_width(ui.available_width());
         card_title(
             ui,
             theme,
@@ -1798,7 +1854,7 @@ fn render_activity(ui: &mut Ui, theme: &QletTheme, state: &UiState) {
             ui.label(RichText::new("No activity recorded yet.").color(theme.text_muted));
         } else {
             for act in &state.activities {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     status_chip(
                         ui,
                         theme,

@@ -35,7 +35,7 @@ blake3 = "1.5"
 hex = "0.4"
 regex = "1.11"
 chrono = { version = "0.4", features = ["serde"] }
-keyring = "3.6"
+keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync-secret-service"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
