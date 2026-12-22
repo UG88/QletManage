@@ -40,6 +40,16 @@ pub struct QueuedUpload {
 }
 
 #[derive(Debug, Clone)]
+pub enum ConfirmAction {
+    PushGitRemote,
+    RemoveGitHubAccount {
+        account_id: String,
+        username: String,
+    },
+    ClearStagedUpload,
+}
+
+#[derive(Debug, Clone)]
 pub struct ToastMessage {
     pub id: u64,
     pub title: String,
@@ -237,6 +247,7 @@ pub struct UiState {
     // Delete repo confirmation
     pub pending_delete_repo: Option<RepositorySummary>,
     pub delete_confirm_text: String,
+    pub pending_confirm: Option<ConfirmAction>,
 
     // Upload Center
     pub staged_items: Vec<StagedUploadItem>,
@@ -336,6 +347,7 @@ impl UiState {
             new_repo_license: String::new(),
             pending_delete_repo: None,
             delete_confirm_text: String::new(),
+            pending_confirm: None,
             staged_items: Vec::new(),
             staging_root: None,
             show_excluded_items: true,

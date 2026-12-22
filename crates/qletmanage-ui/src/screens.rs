@@ -4,7 +4,7 @@ use crate::components::{
     kv_row, lerp_color, link_action_button, mini_stat_block, primary_button, progress_bar,
     secondary_button, status_chip, styled_text_input, tab_button, thin_health_bar,
 };
-use crate::state::{RepoSortMode, UiAction, UiState};
+use crate::state::{ConfirmAction, RepoSortMode, UiAction, UiState};
 use crate::theme::QletTheme;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
 use qletmanage_core::{
@@ -990,7 +990,7 @@ fn render_upload_center(
                         if !state.staged_items.is_empty()
                             && danger_button(ui, theme, "Clear Queue").clicked()
                         {
-                            actions.push(UiAction::ClearStagedUpload);
+                            state.pending_confirm = Some(ConfirmAction::ClearStagedUpload);
                         }
                     });
                 });
@@ -1380,9 +1380,14 @@ fn render_repositories(
                 );
             } else {
                 let results = state.github_explore_results.clone();
+                let explore_h = if state.selected_repo.is_some() {
+                    (ui.available_height() * 0.44).clamp(240.0, 480.0)
+                } else {
+                    (ui.available_height() - 36.0).max(320.0)
+                };
                 ScrollArea::vertical()
                     .id_salt("github_explore_scroll")
-                    .max_height(320.0)
+                    .max_height(explore_h)
                     .show(ui, |ui| {
                         for repo in &results {
                             render_repo_row(ui, theme, state, actions, repo, false);
@@ -1483,11 +1488,16 @@ fn render_repositories(
             }
         }
 
+        let list_max_h = if state.selected_repo.is_some() {
+            (ui.available_height() * 0.46).clamp(240.0, 480.0)
+        } else {
+            (ui.available_height() - 36.0).max(340.0)
+        };
         card_frame(ui, theme, |ui| {
             ui.set_min_width(ui.available_width());
             ScrollArea::vertical()
                 .id_salt("repos_list_scroll")
-                .max_height(340.0)
+                .max_height(list_max_h)
                 .show(ui, |ui| {
                     for repo in &list {
                         render_repo_row(ui, theme, state, actions, repo, true);
@@ -1656,7 +1666,7 @@ fn render_git_changes(
                 actions.push(UiAction::PullGitRemote);
             }
             if primary_button(ui, theme, "Push").clicked() {
-                actions.push(UiAction::PushGitRemote);
+                state.pending_confirm = Some(ConfirmAction::PushGitRemote);
             }
         }
     });
@@ -2305,8 +2315,9 @@ fn render_settings(
                             });
                         }
                         if danger_button(ui, theme, "Remove").clicked() {
-                            actions.push(UiAction::RemoveGitHubAccount {
+                            state.pending_confirm = Some(ConfirmAction::RemoveGitHubAccount {
                                 account_id: acc.id.clone(),
+                                username: acc.username.clone(),
                             });
                         }
                     });
@@ -2565,6 +2576,7 @@ fn render_modals(
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.show_create_repo_modal = false;
         state.pending_delete_repo = None;
+        state.pending_confirm = None;
         state.pending_overwrite_file = None;
         state.pending_vt_upload = None;
         state.show_uninstall_modal = false;
@@ -2573,6 +2585,7 @@ fn render_modals(
 
     let any_modal = state.show_create_repo_modal
         || state.pending_delete_repo.is_some()
+        || state.pending_confirm.is_some()
         || state.pending_overwrite_file.is_some()
         || state.pending_vt_upload.is_some()
         || state.show_uninstall_modal
@@ -2590,6 +2603,62 @@ fn render_modals(
                     CornerRadius::ZERO,
                     Color32::from_rgba_unmultiplied(0, 0, 0, 145),
                 );
+            });
+    }
+
+    if let Some(confirm) = state.pending_confirm.clone() {
+        let (title, body, confirm_lbl, is_danger) = match &confirm {
+            ConfirmAction::PushGitRemote => (
+                "Confirm Git Push",
+                "Push local commits from the current branch to remote 'origin'?".to_string(),
+                "Push to Remote",
+                false,
+            ),
+            ConfirmAction::RemoveGitHubAccount { username, .. } => (
+                "Remove GitHub Account",
+                format!(
+                    "Remove @{username} and delete its saved token from your OS keychain?"
+                ),
+                "Remove Account",
+                true,
+            ),
+            ConfirmAction::ClearStagedUpload => (
+                "Clear Staged Upload",
+                "Remove all currently staged files from the Upload Center?".to_string(),
+                "Clear Staged",
+                true,
+            ),
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(RichText::new(body).color(theme.text_primary));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let clicked = if is_danger {
+                        danger_button(ui, theme, confirm_lbl).clicked()
+                    } else {
+                        primary_button(ui, theme, confirm_lbl).clicked()
+                    };
+                    if clicked {
+                        match confirm {
+                            ConfirmAction::PushGitRemote => actions.push(UiAction::PushGitRemote),
+                            ConfirmAction::RemoveGitHubAccount { account_id, .. } => {
+                                actions.push(UiAction::RemoveGitHubAccount { account_id });
+                            }
+                            ConfirmAction::ClearStagedUpload => {
+                                actions.push(UiAction::ClearStagedUpload);
+                            }
+                        }
+                        state.pending_confirm = None;
+                    }
+                    if secondary_button(ui, theme, "Cancel").clicked() {
+                        state.pending_confirm = None;
+                    }
+                });
             });
     }
 

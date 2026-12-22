@@ -355,7 +355,27 @@ impl GitHubClient {
         Ok(repo.into())
     }
 
+    fn validate_segment(seg: &str) -> Result<&str> {
+        let s = seg.trim();
+        if s.is_empty()
+            || s == "."
+            || s == ".."
+            || s.contains('/')
+            || s.contains('\\')
+            || s.contains('?')
+            || s.contains('#')
+            || s.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(QletError::Validation(format!(
+                "Invalid GitHub identifier: '{seg}'"
+            )));
+        }
+        Ok(s)
+    }
+
     pub async fn list_branches(&self, owner: &str, repo: &str) -> Result<Vec<BranchInfo>> {
+        let owner = Self::validate_segment(owner)?;
+        let repo = Self::validate_segment(repo)?;
         let url = format!(
             "{}/repos/{owner}/{repo}/branches?per_page=100",
             self.base_url
@@ -414,6 +434,8 @@ impl GitHubClient {
     }
 
     pub async fn list_workflow_runs(&self, owner: &str, repo: &str) -> Result<Vec<GhWorkflowRun>> {
+        let owner = Self::validate_segment(owner)?;
+        let repo = Self::validate_segment(repo)?;
         let url = format!(
             "{}/repos/{owner}/{repo}/actions/runs?per_page=10",
             self.base_url
@@ -433,6 +455,8 @@ impl GitHubClient {
     }
 
     pub async fn list_releases(&self, owner: &str, repo: &str) -> Result<Vec<GhRelease>> {
+        let owner = Self::validate_segment(owner)?;
+        let repo = Self::validate_segment(repo)?;
         let url = format!(
             "{}/repos/{owner}/{repo}/releases?per_page=10",
             self.base_url
@@ -457,6 +481,8 @@ impl GitHubClient {
         private: Option<bool>,
         description: Option<&str>,
     ) -> Result<RepositorySummary> {
+        let owner = Self::validate_segment(owner)?;
+        let repo = Self::validate_segment(repo)?;
         let url = format!("{}/repos/{owner}/{repo}", self.base_url);
         let payload = UpdateRepoPayload {
             name: new_name,
@@ -479,6 +505,8 @@ impl GitHubClient {
     }
 
     pub async fn delete_repository(&self, owner: &str, repo: &str) -> Result<()> {
+        let owner = Self::validate_segment(owner)?;
+        let repo = Self::validate_segment(repo)?;
         let url = format!("{}/repos/{owner}/{repo}", self.base_url);
         let resp = self
             .http

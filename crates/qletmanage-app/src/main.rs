@@ -137,6 +137,27 @@ struct QletManageApp {
     last_repo_poll: std::time::Instant,
 }
 
+fn is_safe_external_url(url: &str) -> bool {
+    let u = url.trim();
+    if !u.starts_with("https://") || u.len() > 2048 {
+        return false;
+    }
+    if u.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ';' | '&' | '|' | '<' | '>' | '$' | '(' | ')' | '{' | '}' | '\\'
+            )
+    }) {
+        return false;
+    }
+    let lower = u.to_ascii_lowercase();
+    !["%0", "%22", "%27", "%3b", "%7c", "%26", "%60"]
+        .iter()
+        .any(|pat| lower.contains(pat))
+}
+
 fn discover_local_git_repo() -> Option<PathBuf> {
     let mut cur = std::env::current_dir().ok()?;
     loop {
@@ -1315,6 +1336,14 @@ impl QletManageApp {
                 }
             }
             UiAction::OpenUrl(url) => {
+                if !is_safe_external_url(&url) {
+                    self.push_toast(
+                        "Blocked Unsafe URL",
+                        "Only clean https:// URLs without shell/control characters can be opened.",
+                        true,
+                    );
+                    return;
+                }
                 let res = if cfg!(target_os = "windows") {
                     std::process::Command::new("rundll32")
                         .args(["url.dll,FileProtocolHandler", &url])
