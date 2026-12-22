@@ -4,7 +4,7 @@ use crate::components::{
     kv_row, lerp_color, link_action_button, mini_stat_block, primary_button, progress_bar,
     secondary_button, status_chip, styled_text_input, tab_button, thin_health_bar,
 };
-use crate::state::{UiAction, UiState};
+use crate::state::{RepoSortMode, UiAction, UiState};
 use crate::theme::QletTheme;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
 use qletmanage_core::{
@@ -14,8 +14,23 @@ use qletmanage_core::{
 use std::path::PathBuf;
 
 pub fn render_app(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction> {
-    let theme = QletTheme::from_mode(state.active_theme());
-    theme.apply_to_ctx(ctx, state.settings.reduced_motion);
+    let active_mode = state.active_theme();
+    let theme = QletTheme::from_mode(active_mode);
+    let theme_key = (active_mode, state.settings.reduced_motion);
+    let needs_style = ctx.data_mut(|d| {
+        let prev = d.get_temp::<(qletmanage_core::ThemeMode, bool)>(egui::Id::new(
+            "qlet_applied_theme_key",
+        ));
+        if prev != Some(theme_key) {
+            d.insert_temp(egui::Id::new("qlet_applied_theme_key"), theme_key);
+            true
+        } else {
+            false
+        }
+    });
+    if needs_style {
+        theme.apply_to_ctx(ctx, state.settings.reduced_motion);
+    }
 
     let mut actions = Vec::new();
 
@@ -1150,7 +1165,45 @@ fn render_repositories(
         if secondary_button(ui, theme, "Refresh").clicked() {
             actions.push(UiAction::RefreshRepositories);
         }
-        ui.checkbox(&mut state.repo_sort_by_stars, "Sort by stars");
+
+        ui.add_space(6.0);
+        if tab_button(ui, theme, "All", state.repo_filter_visibility.is_none()).clicked() {
+            state.repo_filter_visibility = None;
+        }
+        if tab_button(
+            ui,
+            theme,
+            "Public",
+            state.repo_filter_visibility == Some(RepoVisibility::Public),
+        )
+        .clicked()
+        {
+            state.repo_filter_visibility = Some(RepoVisibility::Public);
+        }
+        if tab_button(
+            ui,
+            theme,
+            "Private",
+            state.repo_filter_visibility == Some(RepoVisibility::Private),
+        )
+        .clicked()
+        {
+            state.repo_filter_visibility = Some(RepoVisibility::Private);
+        }
+
+        ui.add_space(6.0);
+        egui::ComboBox::from_id_salt("repo_sort_combo")
+            .selected_text(match state.repo_sort_mode {
+                RepoSortMode::Updated => "Sort: Updated",
+                RepoSortMode::Stars => "Sort: Stars",
+                RepoSortMode::Name => "Sort: Name",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.repo_sort_mode, RepoSortMode::Updated, "Updated");
+                ui.selectable_value(&mut state.repo_sort_mode, RepoSortMode::Stars, "Stars");
+                ui.selectable_value(&mut state.repo_sort_mode, RepoSortMode::Name, "Name");
+            });
+
         if !state.repositories.is_empty() {
             status_chip(
                 ui,
@@ -1158,6 +1211,9 @@ fn render_repositories(
                 &format!("{} repos", state.repositories.len()),
                 theme.info,
             );
+        }
+        for org in &state.repo_orgs {
+            status_chip(ui, theme, &format!("@{org}"), theme.accent);
         }
     });
 
@@ -1181,9 +1237,12 @@ fn render_repositories(
             ui.add_space(4.0);
             ui.label(RichText::new(err).color(theme.danger));
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if secondary_button(ui, theme, "Retry").clicked() {
                     actions.push(UiAction::RefreshRepositories);
+                }
+                if primary_button(ui, theme, "Import from Git / gh CLI").clicked() {
+                    actions.push(UiAction::ImportGitHubTokenFromCli);
                 }
                 if secondary_button(ui, theme, "Open Settings").clicked() {
                     actions.push(UiAction::Navigate(NavSection::Settings));
@@ -1238,25 +1297,32 @@ fn render_repositories(
         .repositories
         .iter()
         .filter(|r| {
-            query.is_empty()
+            let vis_ok = state
+                .repo_filter_visibility
+                .is_none_or(|v| r.visibility == v);
+            let q_ok = query.is_empty()
                 || r.full_name.to_lowercase().contains(&query)
                 || r.description
                     .as_deref()
                     .unwrap_or("")
                     .to_lowercase()
-                    .contains(&query)
+                    .contains(&query);
+            vis_ok && q_ok
         })
         .cloned()
         .collect();
 
-    if state.repo_sort_by_stars {
-        list.sort_by(|a, b| b.stargazers_count.cmp(&a.stargazers_count));
+    match state.repo_sort_mode {
+        RepoSortMode::Updated => list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
+        RepoSortMode::Stars => list.sort_by(|a, b| b.stargazers_count.cmp(&a.stargazers_count)),
+        RepoSortMode::Name => list.sort_by(|a, b| a.full_name.to_lowercase().cmp(&b.full_name.to_lowercase())),
     }
 
     card_frame(ui, theme, |ui| {
         ui.set_min_width(ui.available_width());
-        ScrollArea::horizontal()
+        ScrollArea::both()
             .id_salt("repos_table_hscroll")
+            .max_height(320.0)
             .show(ui, |ui| {
                 egui::Grid::new("repos_grid")
                     .striped(true)
@@ -1279,10 +1345,14 @@ fn render_repositories(
                         ui.end_row();
 
                         for repo in list {
+                            let is_selected = state
+                                .selected_repo
+                                .as_ref()
+                                .is_some_and(|s| s.full_name == repo.full_name);
                             ui.label(
                                 RichText::new(&repo.full_name)
                                     .strong()
-                                    .color(theme.text_primary),
+                                    .color(if is_selected { theme.accent } else { theme.text_primary }),
                             );
                             let (vis_lbl, vis_col) = match repo.visibility {
                                 RepoVisibility::Public => ("Public", theme.info),
@@ -1294,6 +1364,9 @@ fn render_repositories(
                             ui.label(RichText::new(repo.stargazers_count.to_string()).monospace());
                             ui.label(RichText::new(format!("{} KB", repo.size_kb)).monospace());
                             ui.horizontal(|ui| {
+                                if secondary_button(ui, theme, if is_selected { "Selected" } else { "Details" }).clicked() {
+                                    actions.push(UiAction::SelectRepository(repo.clone()));
+                                }
                                 if secondary_button(ui, theme, "Open").clicked() {
                                     actions.push(UiAction::OpenUrl(repo.html_url.clone()));
                                 }
@@ -1313,6 +1386,136 @@ fn render_repositories(
                     });
             });
     });
+
+    if let Some(repo) = state.selected_repo.clone() {
+        ui.add_space(10.0);
+        card_frame(ui, theme, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                card_title(ui, theme, &format!("Repository Inspector: {}", repo.full_name));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, theme, "Close").clicked() {
+                        state.selected_repo = None;
+                    }
+                    let toggle_label = if repo.visibility == RepoVisibility::Private {
+                        "Make Public"
+                    } else {
+                        "Make Private"
+                    };
+                    if secondary_button(ui, theme, toggle_label).clicked() {
+                        actions.push(UiAction::UpdateRepository {
+                            owner: repo.owner.clone(),
+                            repo: repo.name.clone(),
+                            description: None,
+                            private: Some(repo.visibility != RepoVisibility::Private),
+                        });
+                    }
+                    if secondary_button(ui, theme, "Copy SSH").clicked() {
+                        ui.ctx().copy_text(repo.ssh_url.clone());
+                    }
+                    if secondary_button(ui, theme, "Open on GitHub").clicked() {
+                        actions.push(UiAction::OpenUrl(repo.html_url.clone()));
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                status_chip(ui, theme, &format!("Branch: {}", repo.default_branch), theme.info);
+                status_chip(ui, theme, &format!("Stars: {}", repo.stargazers_count), theme.accent);
+                status_chip(ui, theme, &format!("Forks: {}", repo.forks_count), theme.text_secondary);
+                status_chip(ui, theme, &format!("Issues: {}", repo.open_issues_count), theme.warning);
+                status_chip(
+                    ui,
+                    theme,
+                    &format!("Updated: {}", repo.updated_at.format("%Y-%m-%d %H:%M")),
+                    theme.text_muted,
+                );
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 150.0).max(160.0);
+                styled_text_input(
+                    ui,
+                    theme,
+                    &mut state.repo_edit_description,
+                    "Repository description...",
+                    false,
+                    w,
+                );
+                if primary_button(ui, theme, "Save Description").clicked() {
+                    actions.push(UiAction::UpdateRepository {
+                        owner: repo.owner.clone(),
+                        repo: repo.name.clone(),
+                        description: Some(state.repo_edit_description.clone()),
+                        private: None,
+                    });
+                }
+            });
+
+            ui.add_space(10.0);
+            if state.repo_details_loading {
+                ui.horizontal(|ui| {
+                    draw_spinner_arc(ui, theme, 16.0, state.settings.reduced_motion);
+                    ui.label(RichText::new("Loading branches, CI runs & releases...").color(theme.text_secondary));
+                });
+            } else {
+                ui.columns(3, |cols| {
+                    elevated_frame(theme).show(&mut cols[0], |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new("Branches").strong().color(theme.text_primary));
+                        ui.add_space(4.0);
+                        if state.repo_branches.is_empty() {
+                            ui.label(RichText::new("No branches found.").size(12.0).color(theme.text_muted));
+                        } else {
+                            for b in state.repo_branches.iter().take(6) {
+                                ui.label(RichText::new(format!("• {}", b.name)).monospace().size(12.0));
+                            }
+                        }
+                    });
+                    elevated_frame(theme).show(&mut cols[1], |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new("CI / Workflow Runs").strong().color(theme.text_primary));
+                        ui.add_space(4.0);
+                        if state.repo_workflow_runs.is_empty() {
+                            ui.label(RichText::new("No workflow runs.").size(12.0).color(theme.text_muted));
+                        } else {
+                            for r in state.repo_workflow_runs.iter().take(5) {
+                                let status_str = r.conclusion.as_deref().unwrap_or(&r.status);
+                                ui.horizontal(|ui| {
+                                    let col = match status_str {
+                                        "success" => theme.success,
+                                        "failure" => theme.danger,
+                                        _ => theme.info,
+                                    };
+                                    status_chip(ui, theme, status_str, col);
+                                    if link_action_button(ui, theme, &r.name, false).clicked() {
+                                        actions.push(UiAction::OpenUrl(r.html_url.clone()));
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    elevated_frame(theme).show(&mut cols[2], |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new("Releases").strong().color(theme.text_primary));
+                        ui.add_space(4.0);
+                        if state.repo_releases.is_empty() {
+                            ui.label(RichText::new("No releases published.").size(12.0).color(theme.text_muted));
+                        } else {
+                            for rel in state.repo_releases.iter().take(5) {
+                                let lbl = rel.name.as_deref().unwrap_or(&rel.tag_name);
+                                if link_action_button(ui, theme, &format!("{} ({})", rel.tag_name, lbl), true).clicked() {
+                                    actions.push(UiAction::OpenUrl(rel.html_url.clone()));
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        });
+    }
 }
 
 fn render_git_changes(
@@ -1965,6 +2168,10 @@ fn render_settings(
                     state.github_token_input.clear();
                 }
             });
+            ui.add_space(6.0);
+            if secondary_button(ui, theme, "Import Token from Git / gh CLI").clicked() {
+                actions.push(UiAction::ImportGitHubTokenFromCli);
+            }
             ui.add_space(10.0);
             if state.accounts.is_empty() {
                 ui.label(

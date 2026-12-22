@@ -1,10 +1,34 @@
 use qletmanage_core::{
     ActivityRecord, AppSettings, AppearanceMode, AutomationRule, BranchInfo, CommitInfo,
     ConflictPolicy, ConnectionState, CreateRepoRequest, GitFileStatus, GitHubAccount, NavSection,
-    NotificationItem, RepositorySummary, SecurityFinding, StagedUploadItem, ThemeMode,
-    ThemePalette, UploadJob, VirusTotalVerdict,
+    NotificationItem, RepoVisibility, RepositorySummary, SecurityFinding, StagedUploadItem,
+    ThemeMode, ThemePalette, UploadJob, VirusTotalVerdict,
 };
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoSortMode {
+    Updated,
+    Stars,
+    Name,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoWorkflowRunInfo {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub html_url: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoReleaseInfo {
+    pub tag_name: String,
+    pub name: Option<String>,
+    pub html_url: String,
+    pub published_at: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ToastMessage {
@@ -58,6 +82,7 @@ pub enum UiAction {
     ConnectGitHubToken {
         token: String,
     },
+    ImportGitHubTokenFromCli,
     SwitchGitHubAccount {
         account_id: String,
     },
@@ -65,6 +90,13 @@ pub enum UiAction {
         account_id: String,
     },
     RefreshRepositories,
+    SelectRepository(RepositorySummary),
+    UpdateRepository {
+        owner: String,
+        repo: String,
+        description: Option<String>,
+        private: Option<bool>,
+    },
     CreateRepository(CreateRepoRequest),
     CloneRepository {
         repo: RepositorySummary,
@@ -165,6 +197,15 @@ pub struct UiState {
     pub repos_loading: bool,
     pub repos_error: Option<String>,
     pub repo_sort_by_stars: bool,
+    pub repo_sort_mode: RepoSortMode,
+    pub repo_filter_visibility: Option<RepoVisibility>,
+    pub repo_orgs: Vec<String>,
+    pub selected_repo: Option<RepositorySummary>,
+    pub repo_details_loading: bool,
+    pub repo_branches: Vec<BranchInfo>,
+    pub repo_workflow_runs: Vec<RepoWorkflowRunInfo>,
+    pub repo_releases: Vec<RepoReleaseInfo>,
+    pub repo_edit_description: String,
 
     // Create repo modal
     pub show_create_repo_modal: bool,
@@ -253,6 +294,15 @@ impl UiState {
             repos_loading: false,
             repos_error: None,
             repo_sort_by_stars: false,
+            repo_sort_mode: RepoSortMode::Updated,
+            repo_filter_visibility: None,
+            repo_orgs: Vec::new(),
+            selected_repo: None,
+            repo_details_loading: false,
+            repo_branches: Vec::new(),
+            repo_workflow_runs: Vec::new(),
+            repo_releases: Vec::new(),
+            repo_edit_description: String::new(),
             show_create_repo_modal: false,
             new_repo_name: String::new(),
             new_repo_desc: String::new(),

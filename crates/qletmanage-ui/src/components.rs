@@ -251,15 +251,15 @@ pub fn card_frame(theme: &QletTheme) -> Frame {
         .fill(theme.surface_1)
         .stroke(Stroke::new(1.0_f32, theme.border_subtle))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(13))
+        .inner_margin(Margin::same(16))
 }
 
 pub fn elevated_frame(theme: &QletTheme) -> Frame {
     Frame::new()
         .fill(theme.surface_2)
         .stroke(Stroke::new(1.0_f32, theme.border_subtle))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::same(10))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
 }
 
 pub fn mini_stat_block(
@@ -310,11 +310,12 @@ pub fn kv_row(ui: &mut Ui, theme: &QletTheme, key: &str, val: &str) {
 }
 
 pub fn status_chip(ui: &mut Ui, theme: &QletTheme, text: &str, color: Color32) {
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26);
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 20);
+    let border = lerp_color(color, theme.border_subtle, 0.45);
     Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, color))
-        .corner_radius(CornerRadius::same(5))
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(
@@ -435,14 +436,16 @@ fn animated_button_impl(
         .animate_bool_responsive(id.with("press"), resp.is_pointer_button_down_on());
 
     let bg = lerp_color(bg_idle, bg_hover, hover_t);
-    let draw_rect = rect.translate(vec2(0.0, press_t * 1.2));
+    let hover_border = lerp_color(border, theme.accent, 0.55);
+    let stroke_col = lerp_color(border, hover_border, hover_t);
+    let draw_rect = rect.translate(vec2(0.0, press_t * 0.8));
 
     let painter = ui.painter_at(rect.expand(2.0));
-    painter.rect_filled(draw_rect, CornerRadius::same(7), bg);
+    painter.rect_filled(draw_rect, CornerRadius::same(8), bg);
     painter.rect_stroke(
         draw_rect,
-        CornerRadius::same(7),
-        Stroke::new(1.0_f32, if resp.hovered() { theme.accent } else { border }),
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, stroke_col),
         egui::StrokeKind::Inside,
     );
     painter.galley(draw_rect.center() - galley.size() * 0.5, galley, text_color);

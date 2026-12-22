@@ -14,7 +14,10 @@ use qletmanage_platform::{
 };
 use qletmanage_project_analyzer::analyze_project;
 use qletmanage_security::{export_findings_markdown, scan_directory, ScanOptions};
-use qletmanage_ui::{render_app, AnalyzerDraftState, ToastMessage, UiAction, UiState};
+use qletmanage_ui::{
+    render_app, AnalyzerDraftState, RepoReleaseInfo, RepoWorkflowRunInfo, ToastMessage, UiAction,
+    UiState,
+};
 use qletmanage_upload::{copy_staged_to_repo, stage_inputs, ExclusionConfig, StagingSummary};
 use qletmanage_virustotal::VirusTotalClient;
 use std::path::PathBuf;
@@ -38,8 +41,18 @@ enum AppEvent {
         token: String,
     },
     AccountConnectFailed(String),
-    RepositoriesLoaded(Vec<RepositorySummary>),
+    RepositoriesLoaded {
+        repos: Vec<RepositorySummary>,
+        orgs: Vec<String>,
+    },
     RepositoriesFailed(String),
+    RepoDetailsLoaded {
+        full_name: String,
+        branches: Vec<BranchInfo>,
+        runs: Vec<RepoWorkflowRunInfo>,
+        releases: Vec<RepoReleaseInfo>,
+    },
+    RepositoryUpdated(RepositorySummary),
     RepositoryCreated(RepositorySummary),
     RepositoryDeleted(String),
     StagingReady(StagingSummary),
@@ -285,14 +298,20 @@ impl QletManageApp {
                     tok
                 }
                 Ok(None) => {
-                    let msg = format!(
-                        "No GitHub token found in OS keychain for @{}. Please reconnect your token in Settings.",
-                        acc.username
-                    );
-                    self.state.repos_loading = false;
-                    self.state.repos_error = Some(msg.clone());
-                    self.push_toast("GitHub Token Missing", msg, true);
-                    return;
+                    if let Some(imported) = CredentialStore::import_github_token_from_cli() {
+                        let _ = CredentialStore::set_github_token(&acc.id, &imported);
+                        self.cached_github_token = Some(imported.clone());
+                        imported
+                    } else {
+                        let msg = format!(
+                            "No GitHub token found in OS keychain for @{}. Please reconnect your token in Settings.",
+                            acc.username
+                        );
+                        self.state.repos_loading = false;
+                        self.state.repos_error = Some(msg.clone());
+                        self.push_toast("GitHub Token Missing", msg, true);
+                        return;
+                    }
                 }
                 Err(e) => {
                     let msg = format!(
@@ -312,14 +331,23 @@ impl QletManageApp {
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
             match GitHubClient::new(token) {
-                Ok(client) => match client.list_repositories(100).await {
-                    Ok(repos) => {
-                        let _ = tx.send(AppEvent::RepositoriesLoaded(repos));
+                Ok(client) => {
+                    let (repos_res, orgs_res) =
+                        tokio::join!(client.list_repositories(100), client.list_orgs());
+                    match repos_res {
+                        Ok(repos) => {
+                            let orgs = orgs_res
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|o| o.login)
+                                .collect();
+                            let _ = tx.send(AppEvent::RepositoriesLoaded { repos, orgs });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::RepositoriesFailed(e.to_string()));
+                        }
                     }
-                    Err(e) => {
-                        let _ = tx.send(AppEvent::RepositoriesFailed(e.to_string()));
-                    }
-                },
+                }
                 Err(e) => {
                     let _ = tx.send(AppEvent::RepositoriesFailed(e.to_string()));
                 }
@@ -403,10 +431,116 @@ impl QletManageApp {
                     self.state.repositories.clear();
                 }
             }
+            UiAction::ImportGitHubTokenFromCli => {
+                if let Some(token) = CredentialStore::import_github_token_from_cli() {
+                    self.handle_action(UiAction::ConnectGitHubToken { token }, ctx);
+                } else {
+                    self.push_toast(
+                        "No CLI Token Found",
+                        "No cached GitHub token was found in `gh` CLI or Git Credential Manager. Paste a PAT above.",
+                        true,
+                    );
+                }
+            }
             UiAction::RefreshRepositories => {
                 self.state.repos_loading = true;
                 self.state.repos_error = None;
                 self.dispatch_refresh_repos();
+            }
+            UiAction::SelectRepository(repo) => {
+                self.state.repo_edit_description =
+                    repo.description.clone().unwrap_or_default();
+                let full_name = repo.full_name.clone();
+                let owner = repo.owner.clone();
+                let name = repo.name.clone();
+                self.state.selected_repo = Some(repo);
+                self.state.repo_details_loading = true;
+                self.state.repo_branches.clear();
+                self.state.repo_workflow_runs.clear();
+                self.state.repo_releases.clear();
+
+                let Some(token) = self.active_github_token() else {
+                    self.state.repo_details_loading = false;
+                    return;
+                };
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    if let Ok(client) = GitHubClient::new(token) {
+                        let (branches_res, runs_res, releases_res) = tokio::join!(
+                            client.list_branches(&owner, &name),
+                            client.list_workflow_runs(&owner, &name),
+                            client.list_releases(&owner, &name),
+                        );
+                        let branches = branches_res.unwrap_or_default();
+                        let runs = runs_res
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|r| RepoWorkflowRunInfo {
+                                name: r.name.unwrap_or_else(|| "Workflow".to_string()),
+                                status: r.status.unwrap_or_else(|| "unknown".to_string()),
+                                conclusion: r.conclusion,
+                                html_url: r.html_url,
+                                created_at: r.created_at.format("%Y-%m-%d %H:%M").to_string(),
+                            })
+                            .collect();
+                        let releases = releases_res
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|rel| RepoReleaseInfo {
+                                tag_name: rel.tag_name,
+                                name: rel.name,
+                                html_url: rel.html_url,
+                                published_at: rel
+                                    .published_at
+                                    .map(|d| d.format("%Y-%m-%d").to_string()),
+                            })
+                            .collect();
+                        let _ = tx.send(AppEvent::RepoDetailsLoaded {
+                            full_name,
+                            branches,
+                            runs,
+                            releases,
+                        });
+                    }
+                });
+            }
+            UiAction::UpdateRepository {
+                owner,
+                repo,
+                description,
+                private,
+            } => {
+                let Some(token) = self.active_github_token() else {
+                    self.push_toast("GitHub Required", "Connect a GitHub account first.", true);
+                    return;
+                };
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    match GitHubClient::new(token) {
+                        Ok(client) => match client
+                            .update_repository(
+                                &owner,
+                                &repo,
+                                None,
+                                private,
+                                description.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(updated) => {
+                                let _ = tx.send(AppEvent::RepositoryUpdated(updated));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "Update Repo Failed".into(),
+                                    message: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        },
+                        Err(e) => error!("GitHub client init failed: {e}"),
+                    }
+                });
             }
             UiAction::CreateRepository(req) => {
                 let Some(token) = self.active_github_token() else {
@@ -1368,15 +1502,53 @@ impl QletManageApp {
                     };
                     self.push_toast("GitHub Auth Failed", err, true);
                 }
-                AppEvent::RepositoriesLoaded(repos) => {
+                AppEvent::RepositoriesLoaded { repos, orgs } => {
                     self.state.repos_loading = false;
                     self.state.repos_error = None;
                     self.state.repositories = repos;
+                    self.state.repo_orgs = orgs;
                 }
                 AppEvent::RepositoriesFailed(err) => {
                     self.state.repos_loading = false;
                     self.state.repos_error = Some(err.clone());
                     self.push_toast("Repositories Sync Failed", err, true);
+                }
+                AppEvent::RepoDetailsLoaded {
+                    full_name,
+                    branches,
+                    runs,
+                    releases,
+                } => {
+                    if self
+                        .state
+                        .selected_repo
+                        .as_ref()
+                        .is_some_and(|r| r.full_name == full_name)
+                    {
+                        self.state.repo_details_loading = false;
+                        self.state.repo_branches = branches;
+                        self.state.repo_workflow_runs = runs;
+                        self.state.repo_releases = releases;
+                    }
+                }
+                AppEvent::RepositoryUpdated(updated) => {
+                    if let Some(slot) = self
+                        .state
+                        .repositories
+                        .iter_mut()
+                        .find(|r| r.full_name == updated.full_name)
+                    {
+                        *slot = updated.clone();
+                    }
+                    if self
+                        .state
+                        .selected_repo
+                        .as_ref()
+                        .is_some_and(|r| r.full_name == updated.full_name)
+                    {
+                        self.state.selected_repo = Some(updated.clone());
+                    }
+                    self.push_toast("Repository Updated", updated.full_name, false);
                 }
                 AppEvent::RepositoryCreated(repo) => {
                     self.push_toast("Repository Created", repo.full_name.clone(), false);

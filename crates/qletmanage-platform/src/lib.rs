@@ -99,6 +99,59 @@ impl CredentialStore {
             Err(e) => Err(QletError::Platform(format!("Keyring delete failed: {e}"))),
         }
     }
+
+    /// Attempts to read an already-authenticated GitHub token from `gh auth token`
+    /// or `git credential fill` (Git Credential Manager) without prompting.
+    pub fn import_github_token_from_cli() -> Option<String> {
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut gh = Command::new("gh");
+        gh.args(["auth", "token"]);
+        #[cfg(windows)]
+        gh.creation_flags(0x08000000);
+        if let Ok(out) = gh.output() {
+            if out.status.success() {
+                let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !tok.is_empty() {
+                    return Some(tok);
+                }
+            }
+        }
+
+        let mut git = Command::new("git");
+        git.args(["credential", "fill"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        git.creation_flags(0x08000000);
+
+        if let Ok(mut child) = git.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b"protocol=https\nhost=github.com\n\n");
+            }
+            if let Ok(out) = child.wait_with_output() {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for line in text.lines() {
+                        if let Some(pw) = line.strip_prefix("password=") {
+                            let tok = pw.trim().to_string();
+                            if !tok.is_empty() {
+                                return Some(tok);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        None
+    }
 }
 
 /// Redacts sensitive tokens or keys before logging or displaying.

@@ -39,19 +39,19 @@ impl QletTheme {
     pub fn warm_dark() -> Self {
         Self {
             is_dark: true,
-            app_bg: Color32::from_rgb(0x1F, 0x1D, 0x1B),
-            sidebar_bg: Color32::from_rgb(0x1A, 0x18, 0x16),
-            surface_1: Color32::from_rgb(0x26, 0x23, 0x20),
-            surface_2: Color32::from_rgb(0x2F, 0x2B, 0x27),
-            surface_hover: Color32::from_rgb(0x3A, 0x34, 0x2F),
-            border_subtle: Color32::from_rgb(0x36, 0x31, 0x2C),
+            app_bg: Color32::from_rgb(0x19, 0x17, 0x15),
+            sidebar_bg: Color32::from_rgb(0x14, 0x12, 0x10),
+            surface_1: Color32::from_rgb(0x21, 0x1E, 0x1B),
+            surface_2: Color32::from_rgb(0x2B, 0x27, 0x23),
+            surface_hover: Color32::from_rgb(0x35, 0x30, 0x2B),
+            border_subtle: Color32::from_rgb(0x2F, 0x2A, 0x25),
             text_primary: Color32::from_rgb(0xF3, 0xEF, 0xE9),
             text_secondary: Color32::from_rgb(0xC2, 0xBA, 0xB0),
             text_muted: Color32::from_rgb(0x8E, 0x86, 0x7C),
             accent: Color32::from_rgb(0xE8, 0x88, 0x16),
             accent_hover: Color32::from_rgb(0xF4, 0x9A, 0x2D),
             accent_tint: Color32::from_rgba_unmultiplied(0xE8, 0x88, 0x16, 36),
-            nav_active_bg: Color32::from_rgb(0x3F, 0x2F, 0x21),
+            nav_active_bg: Color32::from_rgb(0x3C, 0x2D, 0x1F),
             button_text_on_accent: Color32::from_rgb(0x18, 0x14, 0x10),
             success: Color32::from_rgb(0x4E, 0xC9, 0x8B),
             warning: Color32::from_rgb(0xED, 0xB6, 0x54),
@@ -220,7 +220,7 @@ impl QletTheme {
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style.spacing.interact_size = egui::vec2(40.0, 28.0);
         style.interaction.selectable_labels = false;
-        style.animation_time = if reduced_motion { 0.0 } else { 0.16 };
+        style.animation_time = if reduced_motion { 0.0 } else { 0.14 };
 
         style.text_styles = [
             (TextStyle::Heading, FontId::proportional(19.0)),
