@@ -2,7 +2,8 @@ use crate::components::{
     card_title, danger_button, draw_account_avatar, draw_activity_bar_chart, draw_nav_icon,
     draw_qlet_logo, draw_spinner_arc, draw_upload_illustration, elevated_frame, format_bytes,
     kv_row, lerp_color, link_action_button, mini_stat_block, primary_button, progress_bar,
-    secondary_button, status_chip, styled_text_input, tab_button, thin_health_bar,
+    secondary_button, status_chip, styled_checkbox, styled_text_input, tab_button,
+    thin_health_bar,
 };
 use crate::state::{ConfirmAction, RepoSortMode, UiAction, UiState};
 use crate::theme::QletTheme;
@@ -1278,6 +1279,12 @@ fn render_repositories(
         if tab_button(ui, theme, "Explore GitHub", state.repos_tab == 1).clicked() {
             state.repos_tab = 1;
         }
+        if tab_button(ui, theme, "GitHub Profile", state.repos_tab == 2).clicked() {
+            state.repos_tab = 2;
+            if state.gh_profile.login.is_empty() && !state.gh_profile_loading {
+                actions.push(UiAction::RefreshGitHubProfile);
+            }
+        }
         ui.add_space(6.0);
         if state.repos_tab == 0 {
             if primary_button(ui, theme, "Create Repository").clicked() {
@@ -1341,7 +1348,82 @@ fn render_repositories(
 
     ui.add_space(10.0);
 
-    if state.repos_tab == 1 {
+    if state.repos_tab == 2 {
+        card_frame(ui, theme, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let profile_title = if state.gh_profile.login.is_empty() {
+                    "GitHub Profile".to_string()
+                } else {
+                    format!("GitHub Profile: @{}", state.gh_profile.login)
+                };
+                card_title(ui, theme, &profile_title);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, theme, "Refresh Profile").clicked() {
+                        actions.push(UiAction::RefreshGitHubProfile);
+                    }
+                    if !state.gh_profile.html_url.is_empty()
+                        && secondary_button(ui, theme, "Open on GitHub").clicked()
+                    {
+                        actions.push(UiAction::OpenUrl(state.gh_profile.html_url.clone()));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if state.gh_profile_loading {
+                ui.horizontal(|ui| {
+                    draw_spinner_arc(ui, theme, 16.0, state.settings.reduced_motion);
+                    ui.label(RichText::new("Loading profile...").color(theme.info));
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    status_chip(ui, theme, &format!("Public Repos: {}", state.gh_profile.public_repos), theme.info);
+                    status_chip(ui, theme, &format!("Private Repos: {}", state.gh_profile.private_repos), theme.warning);
+                    status_chip(ui, theme, &format!("Followers: {}", state.gh_profile.followers), theme.accent);
+                    status_chip(ui, theme, &format!("Following: {}", state.gh_profile.following), theme.success);
+                });
+                ui.add_space(10.0);
+                let field_w = (ui.available_width() - 120.0).clamp(180.0, 460.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Name:").color(theme.text_secondary));
+                    styled_text_input(ui, theme, &mut state.gh_profile.name, "Display name", false, field_w);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Bio:").color(theme.text_secondary));
+                    styled_text_input(ui, theme, &mut state.gh_profile.bio, "Short bio", false, field_w);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Company:").color(theme.text_secondary));
+                    styled_text_input(ui, theme, &mut state.gh_profile.company, "Company / org", false, field_w);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Location:").color(theme.text_secondary));
+                    styled_text_input(ui, theme, &mut state.gh_profile.location, "City / Country", false, field_w);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Website:").color(theme.text_secondary));
+                    styled_text_input(ui, theme, &mut state.gh_profile.blog, "https://...", false, field_w);
+                });
+                ui.add_space(8.0);
+                if primary_button(
+                    ui,
+                    theme,
+                    if state.gh_profile_saving { "Saving..." } else { "Save GitHub Profile" },
+                )
+                .clicked()
+                    && !state.gh_profile_saving
+                {
+                    actions.push(UiAction::UpdateGitHubProfile {
+                        name: state.gh_profile.name.clone(),
+                        bio: state.gh_profile.bio.clone(),
+                        company: state.gh_profile.company.clone(),
+                        location: state.gh_profile.location.clone(),
+                        blog: state.gh_profile.blog.clone(),
+                    });
+                }
+            }
+        });
+    } else if state.repos_tab == 1 {
         card_frame(ui, theme, |ui| {
             ui.set_min_width(ui.available_width());
             card_title(ui, theme, "Search Any Public GitHub Repository or User");
@@ -1633,6 +1715,159 @@ fn render_repositories(
                     });
                 });
             }
+
+            ui.add_space(12.0);
+            elevated_frame(theme).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    card_title(ui, theme, "GitHub Files & Live Editor");
+                    status_chip(ui, theme, &format!("Branch: {}", state.editor_branch), theme.info);
+                    if !state.editor_dir_path.is_empty() {
+                        status_chip(ui, theme, &format!("/{}", state.editor_dir_path), theme.accent);
+                        if secondary_button(ui, theme, ".. Up").clicked() {
+                            let parent = state
+                                .editor_dir_path
+                                .rsplit_once('/')
+                                .map(|(p, _)| p.to_string())
+                                .unwrap_or_default();
+                            actions.push(UiAction::LoadRepoContents {
+                                owner: repo.owner.clone(),
+                                repo: repo.name.clone(),
+                                path: parent,
+                                branch: state.editor_branch.clone(),
+                            });
+                        }
+                    }
+                    if secondary_button(ui, theme, "Reload").clicked() {
+                        actions.push(UiAction::LoadRepoContents {
+                            owner: repo.owner.clone(),
+                            repo: repo.name.clone(),
+                            path: state.editor_dir_path.clone(),
+                            branch: state.editor_branch.clone(),
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let nw = (ui.available_width() - 160.0).clamp(140.0, 320.0);
+                    styled_text_input(
+                        ui,
+                        theme,
+                        &mut state.editor_new_file_path,
+                        "New file path (e.g. docs/notes.md)",
+                        false,
+                        nw,
+                    );
+                    if secondary_button(ui, theme, "New File").clicked()
+                        && !state.editor_new_file_path.trim().is_empty()
+                    {
+                        let p = state.editor_new_file_path.trim().trim_start_matches('/').to_string();
+                        state.editor_file_path = Some(p.clone());
+                        state.editor_file_sha = None;
+                        state.editor_file_content.clear();
+                        state.editor_commit_message = format!("Create {p}");
+                        state.editor_new_file_path.clear();
+                    }
+                });
+
+                ui.add_space(6.0);
+                if state.editor_loading {
+                    ui.horizontal(|ui| {
+                        draw_spinner_arc(ui, theme, 16.0, state.settings.reduced_motion);
+                        ui.label(RichText::new("Loading repository files...").color(theme.info));
+                    });
+                } else {
+                    ScrollArea::horizontal()
+                        .id_salt("repo_files_strip")
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for entry in &state.editor_entries {
+                                    let lbl = if entry.is_dir {
+                                        format!("[DIR] {}", entry.name)
+                                    } else {
+                                        entry.name.clone()
+                                    };
+                                    if secondary_button(ui, theme, &lbl).clicked() {
+                                        if entry.is_dir {
+                                            actions.push(UiAction::LoadRepoContents {
+                                                owner: repo.owner.clone(),
+                                                repo: repo.name.clone(),
+                                                path: entry.path.clone(),
+                                                branch: state.editor_branch.clone(),
+                                            });
+                                        } else {
+                                            actions.push(UiAction::OpenRepoFile {
+                                                owner: repo.owner.clone(),
+                                                repo: repo.name.clone(),
+                                                path: entry.path.clone(),
+                                                branch: state.editor_branch.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                }
+
+                if let Some(file_path) = state.editor_file_path.clone() {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        status_chip(ui, theme, &file_path, theme.accent);
+                        let cw = (ui.available_width() - 340.0).clamp(160.0, 360.0);
+                        styled_text_input(
+                            ui,
+                            theme,
+                            &mut state.editor_commit_message,
+                            "Commit message...",
+                            false,
+                            cw,
+                        );
+                        if primary_button(
+                            ui,
+                            theme,
+                            if state.editor_saving { "Saving..." } else { "Save & Commit to GitHub" },
+                        )
+                        .clicked()
+                            && !state.editor_saving
+                        {
+                            actions.push(UiAction::SaveRepoFile {
+                                owner: repo.owner.clone(),
+                                repo: repo.name.clone(),
+                                path: file_path.clone(),
+                                branch: state.editor_branch.clone(),
+                                message: state.editor_commit_message.clone(),
+                                content: state.editor_file_content.clone(),
+                                sha: state.editor_file_sha.clone(),
+                            });
+                        }
+                        if let Some(sha) = state.editor_file_sha.clone() {
+                            if danger_button(ui, theme, "Delete File").clicked() {
+                                state.pending_confirm = Some(ConfirmAction::DeleteRepoFile {
+                                    owner: repo.owner.clone(),
+                                    repo: repo.name.clone(),
+                                    path: file_path,
+                                    branch: state.editor_branch.clone(),
+                                    message: state.editor_commit_message.clone(),
+                                    sha,
+                                });
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ScrollArea::both()
+                        .id_salt("repo_file_editor_scroll")
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut state.editor_file_content)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_rows(12)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                }
+            });
         });
     }
 }
@@ -2214,31 +2449,29 @@ fn render_automation(
             elevated_frame(theme).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.checkbox(
-                        &mut rule.enabled,
-                        RichText::new(&rule.name)
-                            .strong()
-                            .color(theme.text_primary),
-                    );
+                    styled_checkbox(ui, theme, &mut rule.enabled, &rule.name);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         status_chip(ui, theme, &rule.trigger, theme.info);
                     });
                 });
                 ui.add_space(4.0);
-                ui.checkbox(
+                styled_checkbox(
+                    ui,
+                    theme,
                     &mut rule.run_secret_scan,
-                    RichText::new("Run local secret scan automatically")
-                        .color(theme.text_secondary),
+                    "Run local secret scan automatically",
                 );
-                ui.checkbox(
+                styled_checkbox(
+                    ui,
+                    theme,
                     &mut rule.run_vt_hash_lookup,
-                    RichText::new("Run VirusTotal hash-first lookup when configured")
-                        .color(theme.text_secondary),
+                    "Run VirusTotal hash-first lookup when configured",
                 );
-                ui.checkbox(
+                styled_checkbox(
+                    ui,
+                    theme,
                     &mut rule.auto_generate_gitignore,
-                    RichText::new("Suggest .gitignore for missing ecosystems")
-                        .color(theme.text_secondary),
+                    "Suggest .gitignore for missing ecosystems",
                 );
                 ui.add_space(8.0);
                 if primary_button(ui, theme, "Save Rule").clicked() {
@@ -2480,9 +2713,11 @@ fn render_settings(
             }
 
             let prev_startup = state.settings.launch_at_startup;
-            ui.checkbox(
+            styled_checkbox(
+                ui,
+                theme,
                 &mut state.settings.launch_at_startup,
-                RichText::new("Launch QletManage on system startup").color(theme.text_secondary),
+                "Launch QletManage on system startup",
             );
             if state.settings.launch_at_startup != prev_startup {
                 actions.push(UiAction::SetAutoStartup(state.settings.launch_at_startup));
@@ -2490,10 +2725,11 @@ fn render_settings(
 
             let prev_tray = state.settings.minimize_to_tray;
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(
+                styled_checkbox(
+                    ui,
+                    theme,
                     &mut state.settings.minimize_to_tray,
-                    RichText::new("Hide to system tray (hidden icons) on close")
-                        .color(theme.text_secondary),
+                    "Hide to system tray (hidden icons) on close",
                 );
                 if secondary_button(ui, theme, "Hide to Tray").clicked() {
                     actions.push(UiAction::HideToTray);
@@ -2504,9 +2740,11 @@ fn render_settings(
             }
 
             let prev_motion = state.settings.reduced_motion;
-            ui.checkbox(
+            styled_checkbox(
+                ui,
+                theme,
                 &mut state.settings.reduced_motion,
-                RichText::new("Reduced motion").color(theme.text_secondary),
+                "Reduced motion",
             );
             if state.settings.reduced_motion != prev_motion {
                 actions.push(UiAction::SaveSettings(state.settings.clone()));
@@ -2628,6 +2866,12 @@ fn render_modals(
                 "Clear Staged",
                 true,
             ),
+            ConfirmAction::DeleteRepoFile { path, .. } => (
+                "Delete File on GitHub",
+                format!("Delete `{path}` directly from the remote GitHub repository?"),
+                "Delete File",
+                true,
+            ),
         };
         egui::Window::new(title)
             .collapsible(false)
@@ -2651,6 +2895,23 @@ fn render_modals(
                             }
                             ConfirmAction::ClearStagedUpload => {
                                 actions.push(UiAction::ClearStagedUpload);
+                            }
+                            ConfirmAction::DeleteRepoFile {
+                                owner,
+                                repo,
+                                path,
+                                branch,
+                                message,
+                                sha,
+                            } => {
+                                actions.push(UiAction::DeleteRepoFile {
+                                    owner,
+                                    repo,
+                                    path,
+                                    branch,
+                                    message,
+                                    sha,
+                                });
                             }
                         }
                         state.pending_confirm = None;

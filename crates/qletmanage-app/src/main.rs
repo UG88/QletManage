@@ -15,8 +15,8 @@ use qletmanage_platform::{
 use qletmanage_project_analyzer::analyze_project;
 use qletmanage_security::{export_findings_markdown, scan_directory, ScanOptions};
 use qletmanage_ui::{
-    render_app, AnalyzerDraftState, QueuedUpload, RepoReleaseInfo, RepoWorkflowRunInfo,
-    ToastMessage, UiAction, UiState,
+    render_app, AnalyzerDraftState, GitHubProfileDraft, QueuedUpload, RepoFileEntryInfo,
+    RepoReleaseInfo, RepoWorkflowRunInfo, ToastMessage, UiAction, UiState,
 };
 use qletmanage_upload::{copy_staged_to_repo, stage_inputs, ExclusionConfig, StagingSummary};
 use qletmanage_virustotal::VirusTotalClient;
@@ -55,6 +55,24 @@ enum AppEvent {
     RepositoryUpdated(RepositorySummary),
     GitHubSearchLoaded(Vec<RepositorySummary>),
     GitHubSearchFailed(String),
+    RepoContentsLoaded {
+        path: String,
+        entries: Vec<RepoFileEntryInfo>,
+    },
+    RepoFileLoaded {
+        path: String,
+        sha: String,
+        content: String,
+    },
+    RepoFileSaved {
+        path: String,
+        commit_sha: String,
+    },
+    RepoFileDeleted {
+        path: String,
+    },
+    GitHubProfileLoaded(GitHubProfileDraft),
+    GitHubProfileFailed(String),
     RepositoryCreated(RepositorySummary),
     RepositoryDeleted(String),
     StagingReady(StagingSummary),
@@ -355,8 +373,26 @@ impl QletManageApp {
         self.runtime.spawn(async move {
             match GitHubClient::new(token) {
                 Ok(client) => {
-                    let (repos_res, orgs_res) =
-                        tokio::join!(client.list_repositories(100), client.list_orgs());
+                    let (repos_res, orgs_res, profile_res) = tokio::join!(
+                        client.list_repositories(100),
+                        client.list_orgs(),
+                        client.get_user_profile()
+                    );
+                    if let Ok(p) = profile_res {
+                        let _ = tx.send(AppEvent::GitHubProfileLoaded(GitHubProfileDraft {
+                            login: p.login,
+                            name: p.name.unwrap_or_default(),
+                            bio: p.bio.unwrap_or_default(),
+                            company: p.company.unwrap_or_default(),
+                            location: p.location.unwrap_or_default(),
+                            blog: p.blog.unwrap_or_default(),
+                            public_repos: p.public_repos,
+                            private_repos: p.owned_private_repos.unwrap_or(0),
+                            followers: p.followers,
+                            following: p.following,
+                            html_url: p.html_url,
+                        }));
+                    }
                     match repos_res {
                         Ok(repos) => {
                             let orgs = orgs_res
@@ -511,23 +547,29 @@ impl QletManageApp {
                 let full_name = repo.full_name.clone();
                 let owner = repo.owner.clone();
                 let name = repo.name.clone();
+                let default_branch = repo.default_branch.clone();
+                self.state.editor_branch = default_branch.clone();
+                self.state.editor_dir_path.clear();
+                self.state.editor_entries.clear();
+                self.state.editor_file_path = None;
+                self.state.editor_file_sha = None;
+                self.state.editor_file_content.clear();
+                self.state.editor_loading = true;
                 self.state.selected_repo = Some(repo);
                 self.state.repo_details_loading = true;
                 self.state.repo_branches.clear();
                 self.state.repo_workflow_runs.clear();
                 self.state.repo_releases.clear();
 
-                let Some(token) = self.active_github_token() else {
-                    self.state.repo_details_loading = false;
-                    return;
-                };
+                let token = self.active_github_token().unwrap_or_default();
                 let tx = self.tx.clone();
                 self.runtime.spawn(async move {
                     if let Ok(client) = GitHubClient::new(token) {
-                        let (branches_res, runs_res, releases_res) = tokio::join!(
+                        let (branches_res, runs_res, releases_res, contents_res) = tokio::join!(
                             client.list_branches(&owner, &name),
                             client.list_workflow_runs(&owner, &name),
                             client.list_releases(&owner, &name),
+                            client.list_repo_contents(&owner, &name, "", &default_branch),
                         );
                         let branches = branches_res.unwrap_or_default();
                         let runs = runs_res
@@ -553,12 +595,263 @@ impl QletManageApp {
                                     .map(|d| d.format("%Y-%m-%d").to_string()),
                             })
                             .collect();
+                        let entries = contents_res
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|e| RepoFileEntryInfo {
+                                name: e.name,
+                                path: e.path,
+                                sha: e.sha,
+                                size: e.size,
+                                is_dir: e.kind == "dir",
+                            })
+                            .collect();
                         let _ = tx.send(AppEvent::RepoDetailsLoaded {
                             full_name,
                             branches,
                             runs,
                             releases,
                         });
+                        let _ = tx.send(AppEvent::RepoContentsLoaded {
+                            path: String::new(),
+                            entries,
+                        });
+                    }
+                });
+            }
+            UiAction::LoadRepoContents {
+                owner,
+                repo,
+                path,
+                branch,
+            } => {
+                self.state.editor_loading = true;
+                self.state.editor_dir_path = path.clone();
+                let token = self.active_github_token().unwrap_or_default();
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    if let Ok(client) = GitHubClient::new(token) {
+                        match client.list_repo_contents(&owner, &repo, &path, &branch).await {
+                            Ok(list) => {
+                                let entries = list
+                                    .into_iter()
+                                    .map(|e| RepoFileEntryInfo {
+                                        name: e.name,
+                                        path: e.path,
+                                        sha: e.sha,
+                                        size: e.size,
+                                        is_dir: e.kind == "dir",
+                                    })
+                                    .collect();
+                                let _ = tx.send(AppEvent::RepoContentsLoaded { path, entries });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "Browse Failed".into(),
+                                    message: e.to_string(),
+                                    is_error: true,
+                                });
+                                let _ = tx.send(AppEvent::RepoContentsLoaded {
+                                    path,
+                                    entries: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+            UiAction::OpenRepoFile {
+                owner,
+                repo,
+                path,
+                branch,
+            } => {
+                self.state.editor_loading = true;
+                let token = self.active_github_token().unwrap_or_default();
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    if let Ok(client) = GitHubClient::new(token) {
+                        match client.get_repo_file(&owner, &repo, &path, &branch).await {
+                            Ok((content, sha)) => {
+                                let _ = tx.send(AppEvent::RepoFileLoaded { path, sha, content });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "Open File Failed".into(),
+                                    message: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+            UiAction::SaveRepoFile {
+                owner,
+                repo,
+                path,
+                branch,
+                message,
+                content,
+                sha,
+            } => {
+                if self.state.editor_saving {
+                    return;
+                }
+                let Some(token) = self.active_github_token() else {
+                    self.push_toast("GitHub Required", "Connect a GitHub account first.", true);
+                    return;
+                };
+                self.state.editor_saving = true;
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    match GitHubClient::new(token) {
+                        Ok(client) => match client
+                            .put_repo_file(
+                                &owner,
+                                &repo,
+                                &path,
+                                &branch,
+                                &message,
+                                &content,
+                                sha.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(commit_sha) => {
+                                let _ = tx.send(AppEvent::RepoFileSaved { path, commit_sha });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "Save to GitHub Failed".into(),
+                                    message: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        },
+                        Err(e) => error!("GitHub client init failed: {e}"),
+                    }
+                });
+            }
+            UiAction::DeleteRepoFile {
+                owner,
+                repo,
+                path,
+                branch,
+                message,
+                sha,
+            } => {
+                let Some(token) = self.active_github_token() else {
+                    self.push_toast("GitHub Required", "Connect a GitHub account first.", true);
+                    return;
+                };
+                self.state.editor_saving = true;
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    if let Ok(client) = GitHubClient::new(token) {
+                        match client
+                            .delete_repo_file(&owner, &repo, &path, &branch, &message, &sha)
+                            .await
+                        {
+                            Ok(_) => {
+                                let _ = tx.send(AppEvent::RepoFileDeleted { path });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "Delete File Failed".into(),
+                                    message: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+            UiAction::RefreshGitHubProfile => {
+                let Some(token) = self.active_github_token() else {
+                    self.push_toast("GitHub Required", "Connect a GitHub account first.", true);
+                    return;
+                };
+                self.state.gh_profile_loading = true;
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    if let Ok(client) = GitHubClient::new(token) {
+                        match client.get_user_profile().await {
+                            Ok(p) => {
+                                let _ = tx.send(AppEvent::GitHubProfileLoaded(
+                                    GitHubProfileDraft {
+                                        login: p.login,
+                                        name: p.name.unwrap_or_default(),
+                                        bio: p.bio.unwrap_or_default(),
+                                        company: p.company.unwrap_or_default(),
+                                        location: p.location.unwrap_or_default(),
+                                        blog: p.blog.unwrap_or_default(),
+                                        public_repos: p.public_repos,
+                                        private_repos: p.owned_private_repos.unwrap_or(0),
+                                        followers: p.followers,
+                                        following: p.following,
+                                        html_url: p.html_url,
+                                    },
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::GitHubProfileFailed(e.to_string()));
+                            }
+                        }
+                    }
+                });
+            }
+            UiAction::UpdateGitHubProfile {
+                name,
+                bio,
+                company,
+                location,
+                blog,
+            } => {
+                let Some(token) = self.active_github_token() else {
+                    self.push_toast("GitHub Required", "Connect a GitHub account first.", true);
+                    return;
+                };
+                self.state.gh_profile_saving = true;
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    if let Ok(client) = GitHubClient::new(token) {
+                        match client
+                            .update_user_profile(
+                                Some(name.trim()),
+                                Some(bio.trim()),
+                                Some(company.trim()),
+                                Some(location.trim()),
+                                Some(blog.trim()),
+                            )
+                            .await
+                        {
+                            Ok(p) => {
+                                let _ = tx.send(AppEvent::GitHubProfileLoaded(
+                                    GitHubProfileDraft {
+                                        login: p.login,
+                                        name: p.name.unwrap_or_default(),
+                                        bio: p.bio.unwrap_or_default(),
+                                        company: p.company.unwrap_or_default(),
+                                        location: p.location.unwrap_or_default(),
+                                        blog: p.blog.unwrap_or_default(),
+                                        public_repos: p.public_repos,
+                                        private_repos: p.owned_private_repos.unwrap_or(0),
+                                        followers: p.followers,
+                                        following: p.following,
+                                        html_url: p.html_url,
+                                    },
+                                ));
+                                let _ = tx.send(AppEvent::Toast {
+                                    title: "Profile Saved".into(),
+                                    message: "GitHub profile updated.".into(),
+                                    is_error: false,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::GitHubProfileFailed(e.to_string()));
+                            }
+                        }
                     }
                 });
             }
@@ -1725,6 +2018,80 @@ impl QletManageApp {
                 AppEvent::GitHubSearchFailed(err) => {
                     self.state.github_explore_loading = false;
                     self.state.github_explore_error = Some(err);
+                }
+                AppEvent::RepoContentsLoaded { path, entries } => {
+                    self.state.editor_loading = false;
+                    self.state.editor_dir_path = path;
+                    self.state.editor_entries = entries;
+                }
+                AppEvent::RepoFileLoaded { path, sha, content } => {
+                    self.state.editor_loading = false;
+                    self.state.editor_file_path = Some(path.clone());
+                    self.state.editor_file_sha = Some(sha);
+                    self.state.editor_file_content = content;
+                    self.state.editor_commit_message = format!("Update {path}");
+                }
+                AppEvent::RepoFileSaved { path, commit_sha } => {
+                    self.state.editor_saving = false;
+                    let short: String = commit_sha.chars().take(7).collect();
+                    self.push_toast(
+                        "Saved to GitHub",
+                        format!("{path} committed ({short})"),
+                        false,
+                    );
+                    self.log_activity("github", "Committed file via Editor", &path, "success");
+                    if let Some(repo) = self.state.selected_repo.clone() {
+                        let branch = self.state.editor_branch.clone();
+                        let dir = self.state.editor_dir_path.clone();
+                        self.handle_action(
+                            UiAction::OpenRepoFile {
+                                owner: repo.owner.clone(),
+                                repo: repo.name.clone(),
+                                path,
+                                branch: branch.clone(),
+                            },
+                            ctx,
+                        );
+                        self.handle_action(
+                            UiAction::LoadRepoContents {
+                                owner: repo.owner,
+                                repo: repo.name,
+                                path: dir,
+                                branch,
+                            },
+                            ctx,
+                        );
+                    }
+                }
+                AppEvent::RepoFileDeleted { path } => {
+                    self.state.editor_saving = false;
+                    self.state.editor_file_path = None;
+                    self.state.editor_file_sha = None;
+                    self.state.editor_file_content.clear();
+                    self.push_toast("File Deleted", path.clone(), false);
+                    if let Some(repo) = self.state.selected_repo.clone() {
+                        let branch = self.state.editor_branch.clone();
+                        let dir = self.state.editor_dir_path.clone();
+                        self.handle_action(
+                            UiAction::LoadRepoContents {
+                                owner: repo.owner,
+                                repo: repo.name,
+                                path: dir,
+                                branch,
+                            },
+                            ctx,
+                        );
+                    }
+                }
+                AppEvent::GitHubProfileLoaded(profile) => {
+                    self.state.gh_profile_loading = false;
+                    self.state.gh_profile_saving = false;
+                    self.state.gh_profile = profile;
+                }
+                AppEvent::GitHubProfileFailed(err) => {
+                    self.state.gh_profile_loading = false;
+                    self.state.gh_profile_saving = false;
+                    self.push_toast("Profile Error", err, true);
                 }
                 AppEvent::GitRefreshed {
                     repo_path,

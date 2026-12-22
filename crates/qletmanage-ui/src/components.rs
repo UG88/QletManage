@@ -351,6 +351,67 @@ pub fn secondary_button(ui: &mut Ui, theme: &QletTheme, label: &str) -> egui::Re
     )
 }
 
+pub fn styled_checkbox(
+    ui: &mut Ui,
+    theme: &QletTheme,
+    checked: &mut bool,
+    label: &str,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        let id = ui.make_persistent_id(("qlet_chk", label)).with(ui.next_auto_id());
+        let (box_rect, mut resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+        if resp.clicked() {
+            *checked = !*checked;
+        }
+        let check_t = ui.ctx().animate_bool_responsive(id.with("c"), *checked);
+        let hover_t = ui.ctx().animate_bool_responsive(id.with("h"), resp.hovered());
+
+        let fill = lerp_color(
+            lerp_color(theme.surface_2, theme.surface_hover, hover_t),
+            theme.accent,
+            check_t,
+        );
+        let border = lerp_color(
+            lerp_color(theme.border_subtle, theme.accent, hover_t * 0.6),
+            theme.accent_hover,
+            check_t,
+        );
+
+        let p = ui.painter_at(box_rect.expand(1.0));
+        p.rect_filled(box_rect, CornerRadius::same(5), fill);
+        p.rect_stroke(
+            box_rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        if check_t > 0.1 {
+            let c = box_rect.center();
+            let s = Stroke::new(2.0_f32, theme.button_text_on_accent);
+            p.line_segment([pos2(c.x - 4.2, c.y + 0.3), pos2(c.x - 1.2, c.y + 3.4)], s);
+            p.line_segment([pos2(c.x - 1.2, c.y + 3.4), pos2(c.x + 4.4, c.y - 3.2)], s);
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if !label.is_empty() {
+            let lbl_resp = ui.add(
+                egui::Label::new(RichText::new(label).size(13.0).color(theme.text_primary))
+                    .sense(Sense::click()),
+            );
+            if lbl_resp.clicked() {
+                *checked = !*checked;
+                resp.mark_changed();
+            }
+            if lbl_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+        resp
+    })
+    .inner
+}
+
 pub fn link_action_button(
     ui: &mut Ui,
     theme: &QletTheme,

@@ -517,6 +517,370 @@ impl GitHubClient {
         self.check_response(resp).await?;
         Ok(())
     }
+
+    fn validate_repo_path(path: &str) -> Result<String> {
+        let cleaned = path.trim().trim_matches('/');
+        if cleaned.is_empty() {
+            return Ok(String::new());
+        }
+        for part in cleaned.split('/') {
+            if part.is_empty()
+                || part == "."
+                || part == ".."
+                || part.contains('\\')
+                || part.contains('?')
+                || part.contains('#')
+                || part.chars().any(|c| c.is_control())
+            {
+                return Err(QletError::Validation(format!(
+                    "Invalid repository path: '{path}'"
+                )));
+            }
+        }
+        Ok(cleaned.to_string())
+    }
+
+    pub async fn get_user_profile(&self) -> Result<GhUserProfile> {
+        let url = format!("{}/user", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        let resp = self.check_response(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))
+    }
+
+    pub async fn update_user_profile(
+        &self,
+        name: Option<&str>,
+        bio: Option<&str>,
+        company: Option<&str>,
+        location: Option<&str>,
+        blog: Option<&str>,
+    ) -> Result<GhUserProfile> {
+        #[derive(Serialize)]
+        struct ProfilePatch<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            bio: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            company: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            location: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            blog: Option<&'a str>,
+        }
+        let url = format!("{}/user", self.base_url);
+        let payload = ProfilePatch {
+            name,
+            bio,
+            company,
+            location,
+            blog,
+        };
+        let resp = self
+            .http
+            .patch(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        let resp = self.check_response(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))
+    }
+
+    pub async fn list_repo_contents(
+        &self,
+        owner: &str,
+        repo: &str,
+        path: &str,
+        branch: &str,
+    ) -> Result<Vec<GhContentEntry>> {
+        let owner = Self::validate_segment(owner)?;
+        let repo = Self::validate_segment(repo)?;
+        let rel = Self::validate_repo_path(path)?;
+        let branch = Self::validate_segment(branch)?;
+        let url = if rel.is_empty() {
+            format!("{}/repos/{owner}/{repo}/contents?ref={branch}", self.base_url)
+        } else {
+            format!(
+                "{}/repos/{owner}/{repo}/contents/{rel}?ref={branch}",
+                self.base_url
+            )
+        };
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        let resp = self.check_response(resp).await?;
+        let mut entries: Vec<GhContentEntry> = resp
+            .json()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        entries.sort_by(|a, b| {
+            let a_dir = a.kind == "dir";
+            let b_dir = b.kind == "dir";
+            b_dir.cmp(&a_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(entries)
+    }
+
+    pub async fn get_repo_file(
+        &self,
+        owner: &str,
+        repo: &str,
+        path: &str,
+        branch: &str,
+    ) -> Result<(String, String)> {
+        #[derive(Deserialize)]
+        struct GhFileBlob {
+            sha: String,
+            #[serde(default)]
+            content: String,
+            #[serde(default)]
+            encoding: String,
+        }
+        let owner = Self::validate_segment(owner)?;
+        let repo = Self::validate_segment(repo)?;
+        let rel = Self::validate_repo_path(path)?;
+        if rel.is_empty() {
+            return Err(QletError::Validation("File path cannot be empty".into()));
+        }
+        let branch = Self::validate_segment(branch)?;
+        let url = format!(
+            "{}/repos/{owner}/{repo}/contents/{rel}?ref={branch}",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        let resp = self.check_response(resp).await?;
+        let blob: GhFileBlob = resp
+            .json()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        if blob.encoding != "base64" {
+            return Err(QletError::Network(format!(
+                "Unsupported GitHub file encoding: {}",
+                blob.encoding
+            )));
+        }
+        let bytes = b64_decode(&blob.content)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| QletError::Validation("Binary or non-UTF-8 file cannot be edited as text".into()))?;
+        Ok((text, blob.sha))
+    }
+
+    pub async fn put_repo_file(
+        &self,
+        owner: &str,
+        repo: &str,
+        path: &str,
+        branch: &str,
+        message: &str,
+        content: &str,
+        sha: Option<&str>,
+    ) -> Result<String> {
+        #[derive(Serialize)]
+        struct PutFilePayload<'a> {
+            message: &'a str,
+            content: String,
+            branch: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sha: Option<&'a str>,
+        }
+        #[derive(Deserialize)]
+        struct PutFileResp {
+            commit: PutCommit,
+        }
+        #[derive(Deserialize)]
+        struct PutCommit {
+            sha: String,
+        }
+        let owner = Self::validate_segment(owner)?;
+        let repo = Self::validate_segment(repo)?;
+        let rel = Self::validate_repo_path(path)?;
+        if rel.is_empty() {
+            return Err(QletError::Validation("File path cannot be empty".into()));
+        }
+        let branch = Self::validate_segment(branch)?;
+        let msg = if message.trim().is_empty() {
+            format!("Update {rel} via QletManage")
+        } else {
+            message.trim().to_string()
+        };
+        let url = format!("{}/repos/{owner}/{repo}/contents/{rel}", self.base_url);
+        let payload = PutFilePayload {
+            message: &msg,
+            content: b64_encode(content.as_bytes()),
+            branch,
+            sha,
+        };
+        let resp = self
+            .http
+            .put(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        let resp = self.check_response(resp).await?;
+        let parsed: PutFileResp = resp
+            .json()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        Ok(parsed.commit.sha)
+    }
+
+    pub async fn delete_repo_file(
+        &self,
+        owner: &str,
+        repo: &str,
+        path: &str,
+        branch: &str,
+        message: &str,
+        sha: &str,
+    ) -> Result<String> {
+        #[derive(Serialize)]
+        struct DelFilePayload<'a> {
+            message: &'a str,
+            sha: &'a str,
+            branch: &'a str,
+        }
+        #[derive(Deserialize)]
+        struct DelFileResp {
+            commit: DelCommit,
+        }
+        #[derive(Deserialize)]
+        struct DelCommit {
+            sha: String,
+        }
+        let owner = Self::validate_segment(owner)?;
+        let repo = Self::validate_segment(repo)?;
+        let rel = Self::validate_repo_path(path)?;
+        if rel.is_empty() {
+            return Err(QletError::Validation("File path cannot be empty".into()));
+        }
+        let branch = Self::validate_segment(branch)?;
+        let msg = if message.trim().is_empty() {
+            format!("Delete {rel} via QletManage")
+        } else {
+            message.trim().to_string()
+        };
+        let url = format!("{}/repos/{owner}/{repo}/contents/{rel}", self.base_url);
+        let payload = DelFilePayload {
+            message: &msg,
+            sha,
+            branch,
+        };
+        let resp = self
+            .http
+            .delete(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        let resp = self.check_response(resp).await?;
+        let parsed: DelFileResp = resp
+            .json()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        Ok(parsed.commit.sha)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GhUserProfile {
+    pub login: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub bio: Option<String>,
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub blog: Option<String>,
+    #[serde(default)]
+    pub public_repos: u64,
+    #[serde(default)]
+    pub owned_private_repos: Option<u64>,
+    #[serde(default)]
+    pub followers: u64,
+    #[serde(default)]
+    pub following: u64,
+    #[serde(default)]
+    pub html_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GhContentEntry {
+    pub name: String,
+    pub path: String,
+    pub sha: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub html_url: Option<String>,
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as usize as u8 as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(input: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b == b'\n' || b == b'\r' || b == b' ' || b == b'\t' {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(QletError::Network("Invalid base64 character in GitHub file".into())),
+        } as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }
 
 impl From<GhRepo> for RepositorySummary {

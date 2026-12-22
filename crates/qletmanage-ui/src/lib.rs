@@ -5,8 +5,8 @@ pub mod theme;
 
 pub use screens::render_app;
 pub use state::{
-    AnalyzerDraftState, ConfirmAction, QueuedUpload, RepoReleaseInfo, RepoSortMode,
-    RepoWorkflowRunInfo, ToastMessage, UiAction, UiState,
+    AnalyzerDraftState, ConfirmAction, GitHubProfileDraft, QueuedUpload, RepoFileEntryInfo,
+    RepoReleaseInfo, RepoSortMode, RepoWorkflowRunInfo, ToastMessage, UiAction, UiState,
 };
 pub use theme::QletTheme;
 

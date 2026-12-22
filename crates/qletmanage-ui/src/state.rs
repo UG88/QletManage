@@ -47,6 +47,38 @@ pub enum ConfirmAction {
         username: String,
     },
     ClearStagedUpload,
+    DeleteRepoFile {
+        owner: String,
+        repo: String,
+        path: String,
+        branch: String,
+        message: String,
+        sha: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoFileEntryInfo {
+    pub name: String,
+    pub path: String,
+    pub sha: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GitHubProfileDraft {
+    pub login: String,
+    pub name: String,
+    pub bio: String,
+    pub company: String,
+    pub location: String,
+    pub blog: String,
+    pub public_repos: u64,
+    pub private_repos: u64,
+    pub followers: u64,
+    pub following: u64,
+    pub html_url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +150,43 @@ pub enum UiAction {
     },
     SearchGitHubRepositories {
         query: String,
+    },
+    LoadRepoContents {
+        owner: String,
+        repo: String,
+        path: String,
+        branch: String,
+    },
+    OpenRepoFile {
+        owner: String,
+        repo: String,
+        path: String,
+        branch: String,
+    },
+    SaveRepoFile {
+        owner: String,
+        repo: String,
+        path: String,
+        branch: String,
+        message: String,
+        content: String,
+        sha: Option<String>,
+    },
+    DeleteRepoFile {
+        owner: String,
+        repo: String,
+        path: String,
+        branch: String,
+        message: String,
+        sha: String,
+    },
+    RefreshGitHubProfile,
+    UpdateGitHubProfile {
+        name: String,
+        bio: String,
+        company: String,
+        location: String,
+        blog: String,
     },
     ClearUploadQueue,
     CreateRepository(CreateRepoRequest),
@@ -235,6 +304,21 @@ pub struct UiState {
     pub github_explore_loading: bool,
     pub github_explore_error: Option<String>,
 
+    // GitHub File Editor & Profile
+    pub editor_branch: String,
+    pub editor_dir_path: String,
+    pub editor_entries: Vec<RepoFileEntryInfo>,
+    pub editor_loading: bool,
+    pub editor_file_path: Option<String>,
+    pub editor_file_sha: Option<String>,
+    pub editor_file_content: String,
+    pub editor_new_file_path: String,
+    pub editor_commit_message: String,
+    pub editor_saving: bool,
+    pub gh_profile: GitHubProfileDraft,
+    pub gh_profile_loading: bool,
+    pub gh_profile_saving: bool,
+
     // Create repo modal
     pub show_create_repo_modal: bool,
     pub new_repo_name: String,
@@ -338,6 +422,19 @@ impl UiState {
             github_explore_results: Vec::new(),
             github_explore_loading: false,
             github_explore_error: None,
+            editor_branch: "main".to_string(),
+            editor_dir_path: String::new(),
+            editor_entries: Vec::new(),
+            editor_loading: false,
+            editor_file_path: None,
+            editor_file_sha: None,
+            editor_file_content: String::new(),
+            editor_new_file_path: String::new(),
+            editor_commit_message: String::new(),
+            editor_saving: false,
+            gh_profile: GitHubProfileDraft::default(),
+            gh_profile_loading: false,
+            gh_profile_saving: false,
             show_create_repo_modal: false,
             new_repo_name: String::new(),
             new_repo_desc: String::new(),

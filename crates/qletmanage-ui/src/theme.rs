@@ -39,12 +39,12 @@ impl QletTheme {
     pub fn warm_dark() -> Self {
         Self {
             is_dark: true,
-            app_bg: Color32::from_rgb(0x19, 0x17, 0x15),
-            sidebar_bg: Color32::from_rgb(0x14, 0x12, 0x10),
-            surface_1: Color32::from_rgb(0x21, 0x1E, 0x1B),
-            surface_2: Color32::from_rgb(0x2B, 0x27, 0x23),
-            surface_hover: Color32::from_rgb(0x35, 0x30, 0x2B),
-            border_subtle: Color32::from_rgb(0x2F, 0x2A, 0x25),
+            app_bg: Color32::from_rgb(0x16, 0x14, 0x12),
+            sidebar_bg: Color32::from_rgb(0x12, 0x10, 0x0E),
+            surface_1: Color32::from_rgb(0x1E, 0x1B, 0x18),
+            surface_2: Color32::from_rgb(0x26, 0x22, 0x1E),
+            surface_hover: Color32::from_rgb(0x30, 0x2B, 0x26),
+            border_subtle: Color32::from_rgb(0x2C, 0x27, 0x22),
             text_primary: Color32::from_rgb(0xF3, 0xEF, 0xE9),
             text_secondary: Color32::from_rgb(0xC2, 0xBA, 0xB0),
             text_muted: Color32::from_rgb(0x8E, 0x86, 0x7C),
