@@ -157,9 +157,11 @@ impl GitHubClient {
             ACCEPT,
             HeaderValue::from_static("application/vnd.github+json"),
         );
-        let auth_val = HeaderValue::from_str(&format!("Bearer {}", token.trim()))
-            .map_err(|_| QletError::Auth("Invalid GitHub token format".to_string()))?;
-        headers.insert(AUTHORIZATION, auth_val);
+        if !token.trim().is_empty() {
+            let auth_val = HeaderValue::from_str(&format!("Bearer {}", token.trim()))
+                .map_err(|_| QletError::Auth("Invalid GitHub token format".to_string()))?;
+            headers.insert(AUTHORIZATION, auth_val);
+        }
 
         let http = Client::builder()
             .default_headers(headers)
@@ -274,6 +276,50 @@ impl GitHubClient {
         resp.json()
             .await
             .map_err(|e| QletError::Network(e.to_string()))
+    }
+
+    pub async fn search_public_repositories(
+        &self,
+        query: &str,
+        per_page: usize,
+    ) -> Result<Vec<RepositorySummary>> {
+        #[derive(Deserialize)]
+        struct GhSearchReposResponse {
+            #[serde(default)]
+            items: Vec<GhRepo>,
+        }
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoded: String = q
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                b' ' => "+".to_string(),
+                _ => format!("%{:02X}", b),
+            })
+            .collect();
+        let url = format!(
+            "{}/search/repositories?q={}&sort=stars&order=desc&per_page={}",
+            self.base_url,
+            encoded,
+            per_page.clamp(1, 50)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        let resp = self.check_response(resp).await?;
+        let parsed: GhSearchReposResponse = resp
+            .json()
+            .await
+            .map_err(|e| QletError::Network(e.to_string()))?;
+        Ok(parsed.items.into_iter().map(Into::into).collect())
     }
 
     pub async fn create_repository(&self, req: &CreateRepoRequest) -> Result<RepositorySummary> {

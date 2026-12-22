@@ -31,6 +31,15 @@ pub struct RepoReleaseInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct QueuedUpload {
+    pub repo_full_name: String,
+    pub branch: String,
+    pub commit_message: String,
+    pub conflict_policy: ConflictPolicy,
+    pub create_new_repo: Option<CreateRepoRequest>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ToastMessage {
     pub id: u64,
     pub title: String,
@@ -97,6 +106,10 @@ pub enum UiAction {
         description: Option<String>,
         private: Option<bool>,
     },
+    SearchGitHubRepositories {
+        query: String,
+    },
+    ClearUploadQueue,
     CreateRepository(CreateRepoRequest),
     CloneRepository {
         repo: RepositorySummary,
@@ -206,6 +219,11 @@ pub struct UiState {
     pub repo_workflow_runs: Vec<RepoWorkflowRunInfo>,
     pub repo_releases: Vec<RepoReleaseInfo>,
     pub repo_edit_description: String,
+    pub repos_tab: usize,
+    pub github_explore_query: String,
+    pub github_explore_results: Vec<RepositorySummary>,
+    pub github_explore_loading: bool,
+    pub github_explore_error: Option<String>,
 
     // Create repo modal
     pub show_create_repo_modal: bool,
@@ -231,6 +249,7 @@ pub struct UiState {
     pub upload_new_repo_name: String,
     pub upload_new_repo_private: bool,
     pub active_upload_job: Option<UploadJob>,
+    pub upload_queue: Vec<QueuedUpload>,
     pub staging_busy: bool,
     pub upload_busy: bool,
 
@@ -303,6 +322,11 @@ impl UiState {
             repo_workflow_runs: Vec::new(),
             repo_releases: Vec::new(),
             repo_edit_description: String::new(),
+            repos_tab: 0,
+            github_explore_query: String::new(),
+            github_explore_results: Vec::new(),
+            github_explore_loading: false,
+            github_explore_error: None,
             show_create_repo_modal: false,
             new_repo_name: String::new(),
             new_repo_desc: String::new(),
@@ -322,6 +346,7 @@ impl UiState {
             upload_new_repo_name: String::new(),
             upload_new_repo_private: true,
             active_upload_job: None,
+            upload_queue: Vec::new(),
             staging_busy: false,
             upload_busy: false,
             active_git_repo_path: None,

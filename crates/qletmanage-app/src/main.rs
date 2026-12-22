@@ -15,8 +15,8 @@ use qletmanage_platform::{
 use qletmanage_project_analyzer::analyze_project;
 use qletmanage_security::{export_findings_markdown, scan_directory, ScanOptions};
 use qletmanage_ui::{
-    render_app, AnalyzerDraftState, RepoReleaseInfo, RepoWorkflowRunInfo, ToastMessage, UiAction,
-    UiState,
+    render_app, AnalyzerDraftState, QueuedUpload, RepoReleaseInfo, RepoWorkflowRunInfo,
+    ToastMessage, UiAction, UiState,
 };
 use qletmanage_upload::{copy_staged_to_repo, stage_inputs, ExclusionConfig, StagingSummary};
 use qletmanage_virustotal::VirusTotalClient;
@@ -53,6 +53,8 @@ enum AppEvent {
         releases: Vec<RepoReleaseInfo>,
     },
     RepositoryUpdated(RepositorySummary),
+    GitHubSearchLoaded(Vec<RepositorySummary>),
+    GitHubSearchFailed(String),
     RepositoryCreated(RepositorySummary),
     RepositoryDeleted(String),
     StagingReady(StagingSummary),
@@ -443,9 +445,44 @@ impl QletManageApp {
                 }
             }
             UiAction::RefreshRepositories => {
+                if self.state.repos_loading {
+                    return;
+                }
                 self.state.repos_loading = true;
                 self.state.repos_error = None;
                 self.dispatch_refresh_repos();
+            }
+            UiAction::SearchGitHubRepositories { query } => {
+                let q = query.trim().to_string();
+                if q.is_empty() {
+                    self.state.github_explore_loading = false;
+                    self.state.github_explore_error = None;
+                    self.state.github_explore_results.clear();
+                    return;
+                }
+                self.state.github_explore_loading = true;
+                self.state.github_explore_error = None;
+                let token = self.active_github_token().unwrap_or_default();
+                let tx = self.tx.clone();
+                self.runtime.spawn(async move {
+                    match GitHubClient::new(token) {
+                        Ok(client) => match client.search_public_repositories(&q, 30).await {
+                            Ok(repos) => {
+                                let _ = tx.send(AppEvent::GitHubSearchLoaded(repos));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::GitHubSearchFailed(e.to_string()));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::GitHubSearchFailed(e.to_string()));
+                        }
+                    }
+                });
+            }
+            UiAction::ClearUploadQueue => {
+                self.state.upload_queue.clear();
+                self.push_toast("Queue Cleared", "Pending queued uploads were removed.", false);
             }
             UiAction::SelectRepository(repo) => {
                 self.state.repo_edit_description =
@@ -642,7 +679,9 @@ impl QletManageApp {
                 }
             }
             UiAction::StageDroppedPaths(paths) => {
-                self.stage_paths(paths);
+                if !self.state.staging_busy {
+                    self.stage_paths(paths);
+                }
             }
             UiAction::ClearStagedUpload => {
                 self.state.staged_items.clear();
@@ -669,6 +708,42 @@ impl QletManageApp {
                     );
                     return;
                 };
+                if self.state.upload_busy {
+                    let target_key = format!("{}@{}", repo_full_name, branch);
+                    let dup_active = self
+                        .state
+                        .active_upload_job
+                        .as_ref()
+                        .is_some_and(|j| {
+                            j.destination_repo == repo_full_name && j.destination_branch == branch
+                        });
+                    let dup_queued = self
+                        .state
+                        .upload_queue
+                        .iter()
+                        .any(|q| q.repo_full_name == repo_full_name && q.branch == branch);
+                    if dup_active || dup_queued {
+                        self.push_toast(
+                            "Duplicate Upload Ignored",
+                            format!("{target_key} is already active or queued."),
+                            false,
+                        );
+                    } else {
+                        self.state.upload_queue.push(QueuedUpload {
+                            repo_full_name: repo_full_name.clone(),
+                            branch: branch.clone(),
+                            commit_message,
+                            conflict_policy,
+                            create_new_repo,
+                        });
+                        self.push_toast(
+                            "Added to Upload Queue",
+                            format!("Queued {target_key} (#{})", self.state.upload_queue.len()),
+                            false,
+                        );
+                    }
+                    return;
+                }
                 let Some(token) = self.active_github_token() else {
                     self.push_toast("GitHub Required", "Connect a GitHub account first.", true);
                     return;
@@ -1462,7 +1537,7 @@ impl QletManageApp {
         });
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AppEvent::Toast {
@@ -1589,15 +1664,38 @@ impl QletManageApp {
                     }
                 }
                 AppEvent::UploadJobUpdated(job) => {
-                    if matches!(
+                    let finished = matches!(
                         job.state,
                         UploadJobState::Completed
                             | UploadJobState::Failed
                             | UploadJobState::Cancelled
-                    ) {
+                    );
+                    if finished {
                         self.state.upload_busy = false;
                     }
                     self.state.active_upload_job = Some(job);
+                    if finished && !self.state.upload_queue.is_empty() {
+                        let next = self.state.upload_queue.remove(0);
+                        self.handle_action(
+                            UiAction::StartUploadAndPush {
+                                repo_full_name: next.repo_full_name,
+                                branch: next.branch,
+                                commit_message: next.commit_message,
+                                conflict_policy: next.conflict_policy,
+                                create_new_repo: next.create_new_repo,
+                            },
+                            ctx,
+                        );
+                    }
+                }
+                AppEvent::GitHubSearchLoaded(repos) => {
+                    self.state.github_explore_loading = false;
+                    self.state.github_explore_error = None;
+                    self.state.github_explore_results = repos;
+                }
+                AppEvent::GitHubSearchFailed(err) => {
+                    self.state.github_explore_loading = false;
+                    self.state.github_explore_error = Some(err);
                 }
                 AppEvent::GitRefreshed {
                     repo_path,
@@ -1681,7 +1779,7 @@ fn load_git_bundle(repo_path: &PathBuf, staged: bool) -> qletmanage_core::Result
 
 impl eframe::App for QletManageApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
+        self.drain_events(ctx);
 
         // Handle instant tray icon clicks and tray menu actions
         let mut tray_actions = Vec::new();
